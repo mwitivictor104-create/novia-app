@@ -1,2 +1,298 @@
-# novia-app
-NOVIA AI assistant app
+main.py
+
+import json
+import os
+import random
+import ssl
+import threading
+import urllib.request
+
+from kivy.app import App
+from kivy.clock import Clock
+from kivy.core.window import Window
+from kivy.metrics import dp, sp
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.button import Button
+from kivy.uix.label import Label
+from kivy.uix.scrollview import ScrollView
+from kivy.uix.spinner import Spinner
+from kivy.uix.tabbedpanel import TabbedPanel, TabbedPanelItem
+from kivy.uix.textinput import TextInput
+
+try:
+    import certifi
+    SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+except Exception:
+    SSL_CTX = None
+
+
+# ---------- helpers ----------
+
+def load_settings():
+    try:
+        with open(App.get_running_app().settings_path) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_settings(data):
+    with open(App.get_running_app().settings_path, "w") as f:
+        json.dump(data, f)
+
+
+def ask_ai(url, text):
+    """Sends {"message": text} to your NOVIA AI and expects {"reply": "..."} back."""
+    body = json.dumps({"message": text}).encode()
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=60, context=SSL_CTX) as r:
+        data = json.loads(r.read().decode())
+    return data.get("reply") or str(data)
+
+
+class ScrollLabel(ScrollView):
+    def __init__(self, text="", **kw):
+        super().__init__(**kw)
+        self.label = Label(
+            text=text, size_hint_y=None, halign="left", valign="top",
+            font_size=sp(16),
+        )
+        self.label.bind(width=self._w, texture_size=self._h)
+        self.add_widget(self.label)
+
+    def _w(self, *a):
+        self.label.text_size = (self.label.width, None)
+
+    def _h(self, *a):
+        self.label.height = self.label.texture_size[1]
+
+    def add(self, line):
+        gap = "\n\n" if self.label.text else ""
+        self.label.text += gap + line
+        Clock.schedule_once(lambda dt: setattr(self, "scroll_y", 0), 0.05)
+
+
+def row(height=dp(52)):
+    return BoxLayout(size_hint_y=None, height=height, spacing=dp(6))
+
+
+# ---------- Chat ----------
+
+class ChatTab(BoxLayout):
+    def __init__(self, **kw):
+        super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
+        self.log = ScrollLabel("NOVIA: Hello! How can I help you?")
+        self.add_widget(self.log)
+        r = row(dp(56))
+        self.box = TextInput(hint_text="Type a message", multiline=False)
+        self.box.bind(on_text_validate=self.send)
+        btn = Button(text="Send", size_hint_x=0.3)
+        btn.bind(on_release=self.send)
+        r.add_widget(self.box)
+        r.add_widget(btn)
+        self.add_widget(r)
+
+    def send(self, *a):
+        text = self.box.text.strip()
+        if not text:
+            return
+        self.box.text = ""
+        self.log.add("You: " + text)
+        url = load_settings().get("ai_url", "").strip()
+        if not url:
+            self.log.add("NOVIA: My AI brain is not connected yet. "
+                         "Open the Settings tab and add its address.")
+            return
+        self.log.add("NOVIA: thinking...")
+        threading.Thread(target=self._worker, args=(url, text), daemon=True).start()
+
+    def _worker(self, url, text):
+        try:
+            reply = ask_ai(url, text)
+        except Exception as e:
+            reply = "Could not reach the AI (" + str(e) + ")"
+        Clock.schedule_once(lambda dt: self.log.add("NOVIA: " + reply))
+
+
+# ---------- Create (picture / video / movie / cartoon) ----------
+
+class CreateTab(BoxLayout):
+    def __init__(self, **kw):
+        super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
+        self.kind = Spinner(
+            text="Picture", values=("Picture", "Video", "Movie", "Cartoon"),
+            size_hint_y=None, height=dp(52),
+        )
+        self.prompt = TextInput(hint_text="Describe what to create", size_hint_y=0.35)
+        go = Button(text="Generate", size_hint_y=None, height=dp(52))
+        go.bind(on_release=self.generate)
+        self.out = ScrollLabel("Your creations will appear here.")
+        for w in (self.kind, self.prompt, go, self.out):
+            self.add_widget(w)
+
+    def generate(self, *a):
+        text = self.prompt.text.strip()
+        if not text:
+            return
+        self.out.add("[" + self.kind.text + "] " + text +
+                     "\nSaved. The generation engine is not connected yet.")
+        self.prompt.text = ""
+
+
+# ---------- Trade (paper trading, goal auto-close) ----------
+
+class TradeTab(BoxLayout):
+    def __init__(self, **kw):
+        super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
+        self.cash = 10000.0
+        self.shares = 0
+        self.price = 100.0
+        self.goal = 11000.0
+        self.closed = False
+
+        self.info = Label(font_size=sp(18), halign="center")
+        self.add_widget(self.info)
+        self.msg = Label(text="PAPER TRADING (practice money only)",
+                         size_hint_y=None, height=dp(40), font_size=sp(14))
+        self.add_widget(self.msg)
+
+        g = row()
+        self.goal_in = TextInput(text="11000", multiline=False,
+                                 input_filter="float", hint_text="Goal")
+        setg = Button(text="Set goal", size_hint_x=0.4)
+        setg.bind(on_release=self.set_goal)
+        g.add_widget(self.goal_in)
+        g.add_widget(setg)
+        self.add_widget(g)
+
+        b = row()
+        buy = Button(text="Buy 1")
+        sell = Button(text="Sell 1")
+        reset = Button(text="Reset")
+        buy.bind(on_release=lambda *a: self.trade(1))
+        sell.bind(on_release=lambda *a: self.trade(-1))
+        reset.bind(on_release=self.reset)
+        for w in (buy, sell, reset):
+            b.add_widget(w)
+        self.add_widget(b)
+
+        self.refresh()
+        Clock.schedule_interval(self.tick, 1.0)
+
+    def equity(self):
+        return self.cash + self.shares * self.price
+
+    def refresh(self):
+        self.info.text = (
+            "Price: {:,.2f}\nShares: {}\nCash: {:,.2f}\n"
+            "Total value: {:,.2f}\nGoal: {:,.2f}"
+        ).format(self.price, self.shares, self.cash, self.equity(), self.goal)
+
+    def tick(self, dt):
+        self.price = max(1.0, self.price * (1 + random.uniform(-0.01, 0.012)))
+        if not self.closed and self.shares > 0 and self.equity() >= self.goal:
+            self.cash += self.shares * self.price
+            self.shares = 0
+            self.closed = True
+            self.msg.text = "Goal reached! Everything was sold to lock in the profit."
+        self.refresh()
+
+    def trade(self, qty):
+        if self.closed:
+            self.msg.text = "Goal reached. Tap Reset to start again."
+            return
+        if qty > 0 and self.cash >= self.price:
+            self.cash -= self.price
+            self.shares += 1
+        elif qty < 0 and self.shares > 0:
+            self.cash += self.price
+            self.shares -= 1
+        self.refresh()
+
+    def set_goal(self, *a):
+        try:
+            self.goal = float(self.goal_in.text)
+            self.msg.text = "Goal set."
+        except ValueError:
+            self.msg.text = "Type a number for the goal."
+        self.refresh()
+
+    def reset(self, *a):
+        self.cash, self.shares, self.price, self.closed = 10000.0, 0, 100.0, False
+        self.msg.text = "Reset. PAPER TRADING (practice money only)"
+        self.refresh()
+
+
+# ---------- Settings ----------
+
+class SettingsTab(BoxLayout):
+    def __init__(self, **kw):
+        super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
+        self.add_widget(Label(text="Address of your NOVIA AI",
+                              size_hint_y=None, height=dp(36)))
+        self.url = TextInput(multiline=False, size_hint_y=None, height=dp(52),
+                             hint_text="https://your-ai-address")
+        self.url.text = load_settings().get("ai_url", "")
+        save = Button(text="Save", size_hint_y=None, height=dp(52))
+        save.bind(on_release=self.save)
+        self.status = Label(size_hint_y=None, height=dp(36))
+        for w in (self.url, save, self.status):
+            self.add_widget(w)
+        self.add_widget(Label())
+
+    def save(self, *a):
+        data = load_settings()
+        data["ai_url"] = self.url.text.strip()
+        save_settings(data)
+        self.status.text = "Saved."
+
+
+# ---------- App ----------
+
+class NoviaApp(App):
+    def build(self):
+        self.title = "NOVIA"
+        Window.clearcolor = (0.05, 0.05, 0.1, 1)
+        Window.softinput_mode = "below_target"
+        self.settings_path = os.path.join(self.user_data_dir, "settings.json")
+
+        panel = TabbedPanel(do_default_tab=False, tab_width=dp(85))
+        first = None
+        for name, cls in (("Chat", ChatTab), ("Create", CreateTab),
+                          ("Trade", TradeTab), ("Settings", SettingsTab)):
+            item = TabbedPanelItem(text=name)
+            item.add_widget(cls())
+            panel.add_widget(item)
+            first = first or item
+        panel.switch_to(first)
+        return panel
+
+
+if __name__ == "__main__":
+    NoviaApp().run()
+
+
+
+buildozer.spec
+
+[app]
+title = NOVIA
+package.name = novia
+package.domain = org.novia
+source.dir = .
+source.include_exts = py,png,jpg,kv,atlas
+version = 0.1
+requirements = python3==3.11.5,hostpython3==3.11.5,kivy==2.3.0,openssl,certifi
+orientation = portrait
+fullscreen = 0
+android.permissions = INTERNET
+android.api = 33
+android.minapi = 24
+android.archs = arm64-v8a
+android.accept_sdk_license = True
+
+[buildozer]
+log_level = 2
+warn_on_root = 0
