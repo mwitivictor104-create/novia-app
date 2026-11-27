@@ -296,3 +296,36 @@ android.accept_sdk_license = True
 [buildozer]
 log_level = 2
 warn_on_root = 0
+
+
+
+github/workflows/build.yml),
+
+
+name: Build NOVIA APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build with Buildozer
+        id: buildozer
+        uses: ArtemSBulgakov/buildozer-action@v1
+        with:
+          command: buildozer android debug
+          buildozer_version: stable
+
+      - name: Save the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOVIA-apk
+          path: ${{ steps.buildozer.outputs.filename }}
+
+
+
