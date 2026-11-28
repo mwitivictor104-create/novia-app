@@ -3,6 +3,7 @@ import os
 import random
 import ssl
 import threading
+import urllib.error
 import urllib.request
 
 from kivy.app import App
@@ -23,6 +24,14 @@ try:
 except Exception:
     SSL_CTX = None
 
+PRESETS = {
+    "Groq": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
+    "Gemini": ("https://generativelanguage.googleapis.com/v1beta/openai",
+               "gemini-2.5-flash"),
+}
+
+SYSTEM_PROMPT = "You are NOVIA, a friendly and helpful AI assistant."
+
 
 # ---------- helpers ----------
 
@@ -39,15 +48,26 @@ def save_settings(data):
         json.dump(data, f)
 
 
-def ask_ai(url, text):
-    """Sends {"message": text} to your NOVIA AI and expects {"reply": "..."} back."""
-    body = json.dumps({"message": text}).encode()
+def ask_ai(settings, messages):
+    """Calls any OpenAI-compatible chat service (Groq, Gemini, ...)."""
+    url = settings["base_url"].rstrip("/") + "/chat/completions"
+    body = json.dumps({"model": settings["model"], "messages": messages}).encode()
     req = urllib.request.Request(
-        url, data=body, headers={"Content-Type": "application/json"}
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + settings["api_key"],
+            "User-Agent": "NOVIA/0.1",
+        },
     )
-    with urllib.request.urlopen(req, timeout=60, context=SSL_CTX) as r:
-        data = json.loads(r.read().decode())
-    return data.get("reply") or str(data)
+    try:
+        with urllib.request.urlopen(req, timeout=60, context=SSL_CTX) as r:
+            data = json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "ignore")[:300]
+        raise RuntimeError("HTTP " + str(e.code) + ": " + detail)
+    return data["choices"][0]["message"]["content"].strip()
 
 
 class ScrollLabel(ScrollView):
@@ -71,6 +91,11 @@ class ScrollLabel(ScrollView):
         self.label.text += gap + line
         Clock.schedule_once(lambda dt: setattr(self, "scroll_y", 0), 0.05)
 
+    def replace_last(self, line):
+        parts = self.label.text.rsplit("\n\n", 1)
+        self.label.text = (parts[0] + "\n\n" if len(parts) == 2 else "") + line
+        Clock.schedule_once(lambda dt: setattr(self, "scroll_y", 0), 0.05)
+
 
 def row(height=dp(52)):
     return BoxLayout(size_hint_y=None, height=height, spacing=dp(6))
@@ -81,6 +106,7 @@ def row(height=dp(52)):
 class ChatTab(BoxLayout):
     def __init__(self, **kw):
         super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
+        self.history = []
         self.log = ScrollLabel("NOVIA: Hello! How can I help you?")
         self.add_widget(self.log)
         r = row(dp(56))
@@ -98,20 +124,23 @@ class ChatTab(BoxLayout):
             return
         self.box.text = ""
         self.log.add("You: " + text)
-        url = load_settings().get("ai_url", "").strip()
-        if not url:
-            self.log.add("NOVIA: My AI brain is not connected yet. "
-                         "Open the Settings tab and add its address.")
+        s = load_settings()
+        if not (s.get("base_url") and s.get("api_key") and s.get("model")):
+            self.log.add("NOVIA: My AI brain is not connected yet. Open the "
+                         "Settings tab, fill in the boxes and tap Save.")
             return
+        self.history.append({"role": "user", "content": text})
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}] + self.history[-20:]
         self.log.add("NOVIA: thinking...")
-        threading.Thread(target=self._worker, args=(url, text), daemon=True).start()
+        threading.Thread(target=self._worker, args=(s, messages), daemon=True).start()
 
-    def _worker(self, url, text):
+    def _worker(self, s, messages):
         try:
-            reply = ask_ai(url, text)
+            reply = ask_ai(s, messages)
+            self.history.append({"role": "assistant", "content": reply})
         except Exception as e:
-            reply = "Could not reach the AI (" + str(e) + ")"
-        Clock.schedule_once(lambda dt: self.log.add("NOVIA: " + reply))
+            reply = "Sorry, I could not get an answer. " + str(e)
+        Clock.schedule_once(lambda dt: self.log.replace_last("NOVIA: " + reply))
 
 
 # ---------- Create (picture / video / movie / cartoon) ----------
@@ -228,22 +257,50 @@ class TradeTab(BoxLayout):
 class SettingsTab(BoxLayout):
     def __init__(self, **kw):
         super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
-        self.add_widget(Label(text="Address of your NOVIA AI",
-                              size_hint_y=None, height=dp(36)))
-        self.url = TextInput(multiline=False, size_hint_y=None, height=dp(52),
-                             hint_text="https://your-ai-address")
-        self.url.text = load_settings().get("ai_url", "")
+        s = load_settings()
+
+        self.add_widget(Label(text="AI service", size_hint_y=None, height=dp(30)))
+        self.provider = Spinner(
+            text=s.get("provider", "Groq"), values=("Groq", "Gemini", "Custom"),
+            size_hint_y=None, height=dp(48),
+        )
+        self.provider.bind(text=self.on_provider)
+        self.add_widget(self.provider)
+
+        self.add_widget(Label(text="Address", size_hint_y=None, height=dp(30)))
+        self.url = TextInput(multiline=False, size_hint_y=None, height=dp(48),
+                             text=s.get("base_url", PRESETS["Groq"][0]))
+        self.add_widget(self.url)
+
+        self.add_widget(Label(text="Key", size_hint_y=None, height=dp(30)))
+        self.key = TextInput(multiline=False, password=True, size_hint_y=None,
+                             height=dp(48), text=s.get("api_key", ""),
+                             hint_text="Paste your key here")
+        self.add_widget(self.key)
+
+        self.add_widget(Label(text="Model name", size_hint_y=None, height=dp(30)))
+        self.model = TextInput(multiline=False, size_hint_y=None, height=dp(48),
+                               text=s.get("model", PRESETS["Groq"][1]))
+        self.add_widget(self.model)
+
         save = Button(text="Save", size_hint_y=None, height=dp(52))
         save.bind(on_release=self.save)
+        self.add_widget(save)
         self.status = Label(size_hint_y=None, height=dp(36))
-        for w in (self.url, save, self.status):
-            self.add_widget(w)
+        self.add_widget(self.status)
         self.add_widget(Label())
 
+    def on_provider(self, spinner, text):
+        if text in PRESETS:
+            self.url.text, self.model.text = PRESETS[text]
+
     def save(self, *a):
-        data = load_settings()
-        data["ai_url"] = self.url.text.strip()
-        save_settings(data)
+        save_settings({
+            "provider": self.provider.text,
+            "base_url": self.url.text.strip(),
+            "api_key": self.key.text.strip(),
+            "model": self.model.text.strip(),
+        })
         self.status.text = "Saved."
 
 
