@@ -29,6 +29,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install buildozer "cython==3.0.11" setuptools
 
+      - name: Remember the signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: novia-debug-keystore-v1
+
       - name: Build APK
         shell: bash
         run: buildozer -v android debug 2>&1 | tee build.log
