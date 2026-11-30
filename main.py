@@ -17,6 +17,7 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.spinner import Spinner
 from kivy.uix.tabbedpanel import TabbedPanel, TabbedPanelItem
 from kivy.uix.textinput import TextInput
+from kivy.utils import escape_markup
 
 try:
     import certifi
@@ -27,25 +28,41 @@ except Exception:
 PRESETS = {
     "Groq": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
     "Gemini": ("https://generativelanguage.googleapis.com/v1beta/openai",
-               "gemini-2.5-flash"),
+               "gemini-3.8-flash"),
 }
 
 SYSTEM_PROMPT = "You are NOVIA, a friendly and helpful AI assistant."
+GREETING = "Hello! How can I help you?"
 
 
 # ---------- helpers ----------
 
-def load_settings():
+def data_path(name):
+    return os.path.join(App.get_running_app().user_data_dir, name)
+
+
+def load_json(name, default):
     try:
-        with open(App.get_running_app().settings_path) as f:
+        with open(data_path(name)) as f:
             return json.load(f)
     except Exception:
-        return {}
+        return default
+
+
+def save_json(name, data):
+    try:
+        with open(data_path(name), "w") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
+
+
+def load_settings():
+    return load_json("settings.json", {})
 
 
 def save_settings(data):
-    with open(App.get_running_app().settings_path, "w") as f:
-        json.dump(data, f)
+    save_json("settings.json", data)
 
 
 def ask_ai(settings, messages):
@@ -58,7 +75,7 @@ def ask_ai(settings, messages):
         headers={
             "Content-Type": "application/json",
             "Authorization": "Bearer " + settings["api_key"],
-            "User-Agent": "NOVIA/0.1",
+            "User-Agent": "NOVIA/0.3",
         },
     )
     try:
@@ -70,12 +87,35 @@ def ask_ai(settings, messages):
     return data["choices"][0]["message"]["content"].strip()
 
 
+def explain(err):
+    msg = str(err)
+    if "HTTP 401" in msg or "HTTP 403" in msg:
+        return ("The key was rejected. Check the key and the AI service "
+                "in Settings.")
+    if "HTTP 404" in msg:
+        return ("That model is not available. Change the Model name in "
+                "Settings. Details: " + msg[:250])
+    if "HTTP 429" in msg:
+        return "Free limit reached. Wait a minute and try again."
+    if "urlopen error" in msg or "timed out" in msg:
+        return "No internet connection. Check Wi-Fi or mobile data."
+    return "Sorry, I could not get an answer. " + msg[:250]
+
+
+def fmt_user(text):
+    return "[color=7fb3ff][b]You:[/b][/color] " + escape_markup(text)
+
+
+def fmt_novia(text):
+    return "[color=7fffb0][b]NOVIA:[/b][/color] " + escape_markup(text)
+
+
 class ScrollLabel(ScrollView):
     def __init__(self, text="", **kw):
         super().__init__(**kw)
         self.label = Label(
             text=text, size_hint_y=None, halign="left", valign="top",
-            font_size=sp(16),
+            font_size=sp(16), markup=True,
         )
         self.label.bind(width=self._w, texture_size=self._h)
         self.add_widget(self.label)
@@ -86,15 +126,17 @@ class ScrollLabel(ScrollView):
     def _h(self, *a):
         self.label.height = self.label.texture_size[1]
 
+    def set_text(self, text):
+        self.label.text = text
+        Clock.schedule_once(lambda dt: setattr(self, "scroll_y", 0), 0.05)
+
     def add(self, line):
         gap = "\n\n" if self.label.text else ""
-        self.label.text += gap + line
-        Clock.schedule_once(lambda dt: setattr(self, "scroll_y", 0), 0.05)
+        self.set_text(self.label.text + gap + line)
 
     def replace_last(self, line):
         parts = self.label.text.rsplit("\n\n", 1)
-        self.label.text = (parts[0] + "\n\n" if len(parts) == 2 else "") + line
-        Clock.schedule_once(lambda dt: setattr(self, "scroll_y", 0), 0.05)
+        self.set_text((parts[0] + "\n\n" if len(parts) == 2 else "") + line)
 
 
 def row(height=dp(52)):
@@ -106,9 +148,19 @@ def row(height=dp(52)):
 class ChatTab(BoxLayout):
     def __init__(self, **kw):
         super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
-        self.history = []
-        self.log = ScrollLabel("NOVIA: Hello! How can I help you?")
+        self.history = load_json("chat.json", [])
+
+        top = row(dp(44))
+        new_btn = Button(text="New chat", size_hint_x=0.35)
+        new_btn.bind(on_release=self.new_chat)
+        top.add_widget(new_btn)
+        top.add_widget(Label())
+        self.add_widget(top)
+
+        self.log = ScrollLabel("")
         self.add_widget(self.log)
+        self.render()
+
         r = row(dp(56))
         self.box = TextInput(hint_text="Type a message", multiline=False)
         self.box.bind(on_text_validate=self.send)
@@ -118,29 +170,46 @@ class ChatTab(BoxLayout):
         r.add_widget(btn)
         self.add_widget(r)
 
+    def render(self):
+        lines = [fmt_novia(GREETING)]
+        for m in self.history:
+            if m["role"] == "user":
+                lines.append(fmt_user(m["content"]))
+            else:
+                lines.append(fmt_novia(m["content"]))
+        self.log.set_text("\n\n".join(lines))
+
+    def new_chat(self, *a):
+        self.history = []
+        save_json("chat.json", self.history)
+        self.render()
+
     def send(self, *a):
         text = self.box.text.strip()
         if not text:
             return
         self.box.text = ""
-        self.log.add("You: " + text)
+        self.log.add(fmt_user(text))
         s = load_settings()
         if not (s.get("base_url") and s.get("api_key") and s.get("model")):
-            self.log.add("NOVIA: My AI brain is not connected yet. Open the "
-                         "Settings tab, fill in the boxes and tap Save.")
+            self.log.add(fmt_novia("My AI brain is not connected yet. Open the "
+                                   "Settings tab, fill in the boxes and tap Save."))
             return
         self.history.append({"role": "user", "content": text})
         messages = [{"role": "system", "content": SYSTEM_PROMPT}] + self.history[-20:]
-        self.log.add("NOVIA: thinking...")
+        self.log.add(fmt_novia("thinking..."))
         threading.Thread(target=self._worker, args=(s, messages), daemon=True).start()
 
     def _worker(self, s, messages):
         try:
             reply = ask_ai(s, messages)
             self.history.append({"role": "assistant", "content": reply})
+            save_json("chat.json", self.history)
         except Exception as e:
-            reply = "Sorry, I could not get an answer. " + str(e)
-        Clock.schedule_once(lambda dt: self.log.replace_last("NOVIA: " + reply))
+            reply = explain(e)
+            if self.history and self.history[-1]["role"] == "user":
+                self.history.pop()
+        Clock.schedule_once(lambda dt: self.log.replace_last(fmt_novia(reply)))
 
 
 # ---------- Create (picture / video / movie / cartoon) ----------
@@ -163,7 +232,8 @@ class CreateTab(BoxLayout):
         text = self.prompt.text.strip()
         if not text:
             return
-        self.out.add("[" + self.kind.text + "] " + text +
+        self.out.add("[" + escape_markup(self.kind.text) + "] " +
+                     escape_markup(text) +
                      "\nSaved. The generation engine is not connected yet.")
         self.prompt.text = ""
 
@@ -261,7 +331,7 @@ class SettingsTab(BoxLayout):
 
         self.add_widget(Label(text="AI service", size_hint_y=None, height=dp(30)))
         self.provider = Spinner(
-            text=s.get("provider", "Groq"), values=("Groq", "Gemini", "Custom"),
+            text=s.get("provider", "Gemini"), values=("Groq", "Gemini", "Custom"),
             size_hint_y=None, height=dp(48),
         )
         self.provider.bind(text=self.on_provider)
@@ -269,7 +339,7 @@ class SettingsTab(BoxLayout):
 
         self.add_widget(Label(text="Address", size_hint_y=None, height=dp(30)))
         self.url = TextInput(multiline=False, size_hint_y=None, height=dp(48),
-                             text=s.get("base_url", PRESETS["Groq"][0]))
+                             text=s.get("base_url", PRESETS["Gemini"][0]))
         self.add_widget(self.url)
 
         self.add_widget(Label(text="Key", size_hint_y=None, height=dp(30)))
@@ -280,7 +350,7 @@ class SettingsTab(BoxLayout):
 
         self.add_widget(Label(text="Model name", size_hint_y=None, height=dp(30)))
         self.model = TextInput(multiline=False, size_hint_y=None, height=dp(48),
-                               text=s.get("model", PRESETS["Groq"][1]))
+                               text=s.get("model", PRESETS["Gemini"][1]))
         self.add_widget(self.model)
 
         save = Button(text="Save", size_hint_y=None, height=dp(52))
@@ -311,7 +381,6 @@ class NoviaApp(App):
         self.title = "NOVIA"
         Window.clearcolor = (0.05, 0.05, 0.1, 1)
         Window.softinput_mode = "below_target"
-        self.settings_path = os.path.join(self.user_data_dir, "settings.json")
 
         panel = TabbedPanel(do_default_tab=False, tab_width=dp(85))
         first = None
