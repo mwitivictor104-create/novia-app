@@ -29,6 +29,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install buildozer "cython==3.0.11" setuptools
 
+      - name: Use the uploaded picture as the icon
+        run: |
+          for f in *.png; do
+            if [ -e "$f" ] && [ "$f" != "icon.png" ]; then
+              cp "$f" icon.png
+              break
+            fi
+          done
+          ls -l icon.png
+
       - name: Remember the signing key
         uses: actions/cache@v4
         with:
