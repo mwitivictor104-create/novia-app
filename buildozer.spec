@@ -4,10 +4,11 @@ package.name = novia
 package.domain = org.novia
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas
-version = 0.3
+version = 0.4
 requirements = python3==3.11.5,hostpython3==3.11.5,kivy==2.3.0,openssl,certifi
 orientation = portrait
 fullscreen = 0
+icon.filename = %(source.dir)s/icon.png
 android.permissions = INTERNET
 android.api = 33
 android.minapi = 24
