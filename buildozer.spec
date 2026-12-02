@@ -3,8 +3,8 @@ title = NOVIA
 package.name = novia
 package.domain = org.novia
 source.dir = .
-source.include_exts = py,png,jpg,kv,atlas
-version = 0.4
+source.include_exts = py,png,jpg,kv,atlas,json
+version = 0.5
 requirements = python3==3.11.5,hostpython3==3.11.5,kivy==2.3.0,openssl,certifi
 orientation = portrait
 fullscreen = 0
