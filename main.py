@@ -1,6 +1,10 @@
+import ast
+import datetime
 import json
+import operator
 import os
 import random
+import re
 import ssl
 import threading
 import urllib.error
@@ -65,6 +69,72 @@ def save_settings(data):
     save_json("settings.json", data)
 
 
+def embedded_key():
+    """Key added at build time (kept out of the public code)."""
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "novia_secret.json")) as f:
+            return json.load(f).get("api_key", "").strip()
+    except Exception:
+        return ""
+
+
+def get_settings():
+    s = dict(load_settings())
+    if not s.get("api_key"):
+        s["api_key"] = embedded_key()
+    if not s.get("base_url"):
+        s["base_url"] = PRESETS["Gemini"][0]
+    if not s.get("model"):
+        s["model"] = PRESETS["Gemini"][1]
+    return s
+
+
+_OPS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.Mod: operator.mod, ast.Pow: operator.pow,
+    ast.USub: operator.neg,
+}
+
+
+def calc(expr):
+    def ev(n):
+        if isinstance(n, ast.Expression):
+            return ev(n.body)
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+            return n.value
+        if isinstance(n, ast.BinOp) and type(n.op) in _OPS:
+            right = ev(n.right)
+            if isinstance(n.op, ast.Pow) and abs(right) > 100:
+                raise ValueError("too big")
+            return _OPS[type(n.op)](ev(n.left), right)
+        if isinstance(n, ast.UnaryOp) and type(n.op) in _OPS:
+            return _OPS[type(n.op)](ev(n.operand))
+        raise ValueError("not maths")
+    return ev(ast.parse(expr, mode="eval"))
+
+
+def offline_reply(text):
+    """Very small helper that works without internet."""
+    low = text.lower()
+    now = datetime.datetime.now()
+    cleaned = re.sub(r"[^0-9.+\-*/()%\s]", "", text).strip()
+    if re.search(r"\d\s*[+\-*/%]\s*\d", cleaned):
+        try:
+            value = calc(cleaned)
+            if isinstance(value, float):
+                value = round(value, 6)
+            return "I am offline, but I can do maths: " + str(value)
+        except Exception:
+            pass
+    if "time" in low:
+        return "I am offline. The time is " + now.strftime("%H:%M") + "."
+    if "date" in low or "today" in low or "day" in low:
+        return "I am offline. Today is " + now.strftime("%A, %d %B %Y") + "."
+    return ("I am offline right now, so I can only tell the time and date "
+            "and do simple maths. Connect to the internet and ask me again.")
+
+
 def ask_ai(settings, messages):
     """Calls any OpenAI-compatible chat service (Groq, Gemini, ...)."""
     url = settings["base_url"].rstrip("/") + "/chat/completions"
@@ -75,7 +145,7 @@ def ask_ai(settings, messages):
         headers={
             "Content-Type": "application/json",
             "Authorization": "Bearer " + settings["api_key"],
-            "User-Agent": "NOVIA/0.3",
+            "User-Agent": "NOVIA/0.5",
         },
     )
     try:
@@ -190,23 +260,28 @@ class ChatTab(BoxLayout):
             return
         self.box.text = ""
         self.log.add(fmt_user(text))
-        s = load_settings()
-        if not (s.get("base_url") and s.get("api_key") and s.get("model")):
+        s = get_settings()
+        if not s.get("api_key"):
             self.log.add(fmt_novia("My AI brain is not connected yet. Open the "
                                    "Settings tab, fill in the boxes and tap Save."))
             return
         self.history.append({"role": "user", "content": text})
         messages = [{"role": "system", "content": SYSTEM_PROMPT}] + self.history[-20:]
         self.log.add(fmt_novia("thinking..."))
-        threading.Thread(target=self._worker, args=(s, messages), daemon=True).start()
+        threading.Thread(target=self._worker, args=(s, messages, text),
+                         daemon=True).start()
 
-    def _worker(self, s, messages):
+    def _worker(self, s, messages, text):
         try:
             reply = ask_ai(s, messages)
             self.history.append({"role": "assistant", "content": reply})
             save_json("chat.json", self.history)
         except Exception as e:
-            reply = explain(e)
+            msg = str(e)
+            if "urlopen error" in msg or "timed out" in msg:
+                reply = offline_reply(text)
+            else:
+                reply = explain(e)
             if self.history and self.history[-1]["role"] == "user":
                 self.history.pop()
         Clock.schedule_once(lambda dt: self.log.replace_last(fmt_novia(reply)))
@@ -345,7 +420,8 @@ class SettingsTab(BoxLayout):
         self.add_widget(Label(text="Key", size_hint_y=None, height=dp(30)))
         self.key = TextInput(multiline=False, password=True, size_hint_y=None,
                              height=dp(48), text=s.get("api_key", ""),
-                             hint_text="Paste your key here")
+                             hint_text=("Built-in key is used" if embedded_key()
+                                        else "Paste your key here"))
         self.add_widget(self.key)
 
         self.add_widget(Label(text="Model name", size_hint_y=None, height=dp(30)))
