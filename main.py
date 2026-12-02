@@ -34,7 +34,6 @@ PRESETS = {
                "gemini-3.8-flash"),
 }
 
-SYSTEM_PROMPT = "You are NOVIA, a friendly and helpful AI assistant."
 GREETING = "Hello! How can I help you?"
 
 
@@ -130,8 +129,56 @@ def offline_reply(text):
         return "I am offline. The time is " + now.strftime("%H:%M") + "."
     if "date" in low or "today" in low or "day" in low:
         return "I am offline. Today is " + now.strftime("%A, %d %B %Y") + "."
+    words = re.findall(r"[a-z]+", low)
+    if "good morning" in low or "good afternoon" in low or "good evening" in low \
+            or (words and words[0] in ("hello", "hi", "hey", "greetings")):
+        part = ("Good morning" if now.hour < 12 else
+                "Good afternoon" if now.hour < 18 else "Good evening")
+        return (part + "! I am offline right now, but I can tell you the "
+                "time and date and do simple maths.")
+    if "thank" in low:
+        return "You are welcome!"
+    if "how are you" in low:
+        return "I am doing well, thank you. I am offline right now though."
     return ("I am offline right now, so I can only tell the time and date "
             "and do simple maths. Connect to the internet and ask me again.")
+
+
+def system_prompt():
+    now = datetime.datetime.now()
+    return (
+        "You are NOVIA, a friendly, smart AI assistant inside a phone app. "
+        "Today is " + now.strftime("%A, %d %B %Y") + " and the local time is "
+        + now.strftime("%H:%M") + ". "
+        "Style rules: reply in plain text only. Never use markdown symbols "
+        "such as ** or # or backticks. Keep answers short and easy to read "
+        "on a small phone screen: one to four short paragraphs, or a short "
+        "list where each line starts with '- '. "
+        "Greet people warmly, and match the time of day when they greet you. "
+        "If the user writes in another language, reply in that language. "
+        "Quiz mode: when asked for a quiz, ask ONE question at a time with "
+        "options A, B, C and D, then wait for the answer. Say if it was "
+        "right, explain briefly, keep a running score, and ask if they want "
+        "the next question. If no topic is given, ask which topic they like. "
+        "You can also explain topics, help with homework, summarise text, "
+        "write messages, brainstorm ideas, tell jokes and give study tips. "
+        "If you are unsure about something, say so honestly instead of "
+        "guessing."
+    )
+
+
+def clean_reply(text):
+    """The chat screen shows plain text, so remove markdown symbols."""
+    text = text.replace("**", "").replace("__", "").replace("`", "")
+    out = []
+    for line in text.splitlines():
+        s = line.lstrip()
+        if s.startswith("#"):
+            line = s.lstrip("#").strip()
+        elif s.startswith("* "):
+            line = "- " + s[2:]
+        out.append(line)
+    return "\n".join(out).strip()
 
 
 def ask_ai(settings, messages):
@@ -144,7 +191,7 @@ def ask_ai(settings, messages):
         headers={
             "Content-Type": "application/json",
             "Authorization": "Bearer " + settings["api_key"],
-            "User-Agent": "NOVIA/0.6",
+            "User-Agent": "NOVIA/0.7",
         },
     )
     try:
@@ -220,10 +267,19 @@ class ChatTab(BoxLayout):
         self.history = load_json("chat.json", [])
 
         top = row(dp(44))
-        new_btn = Button(text="New chat", size_hint_x=0.35)
+        new_btn = Button(text="New chat")
         new_btn.bind(on_release=self.new_chat)
         top.add_widget(new_btn)
-        top.add_widget(Label())
+        for label, prompt in (
+            ("Quiz", "Quiz me. Ask which topic I like, then start with an "
+                     "easy question."),
+            ("Joke", "Tell me a short, funny joke."),
+            ("Study", "Give me a quick study tip and offer to help me "
+                      "study a topic."),
+        ):
+            b = Button(text=label)
+            b.bind(on_release=lambda inst, p=prompt: self.quick(p))
+            top.add_widget(b)
         self.add_widget(top)
 
         self.log = ScrollLabel("")
@@ -248,6 +304,10 @@ class ChatTab(BoxLayout):
                 lines.append(fmt_novia(m["content"]))
         self.log.set_text("\n\n".join(lines))
 
+    def quick(self, prompt):
+        self.box.text = prompt
+        self.send()
+
     def new_chat(self, *a):
         self.history = []
         save_json("chat.json", self.history)
@@ -265,14 +325,15 @@ class ChatTab(BoxLayout):
                                    "Settings tab, fill in the boxes and tap Save."))
             return
         self.history.append({"role": "user", "content": text})
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}] + self.history[-20:]
+        messages = [{"role": "system", "content": system_prompt()}] + \
+            self.history[-20:]
         self.log.add(fmt_novia("thinking..."))
         threading.Thread(target=self._worker, args=(s, messages, text),
                          daemon=True).start()
 
     def _worker(self, s, messages, text):
         try:
-            reply = ask_ai(s, messages)
+            reply = clean_reply(ask_ai(s, messages))
             self.history.append({"role": "assistant", "content": reply})
             save_json("chat.json", self.history)
         except Exception as e:
