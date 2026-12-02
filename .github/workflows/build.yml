@@ -39,6 +39,16 @@ jobs:
           done
           ls -l icon.png
 
+      - name: Add the AI key to the app
+        env:
+          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+        run: |
+          python - <<'PY'
+          import json, os
+          json.dump({"api_key": os.environ.get("GEMINI_KEY", "")},
+                    open("novia_secret.json", "w"))
+          PY
+
       - name: Remember the signing key
         uses: actions/cache@v4
         with:
