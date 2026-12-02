@@ -19,7 +19,6 @@ from kivy.uix.button import Button
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.spinner import Spinner
-from kivy.uix.tabbedpanel import TabbedPanel, TabbedPanelItem
 from kivy.uix.textinput import TextInput
 from kivy.utils import escape_markup
 
@@ -145,7 +144,7 @@ def ask_ai(settings, messages):
         headers={
             "Content-Type": "application/json",
             "Authorization": "Bearer " + settings["api_key"],
-            "User-Agent": "NOVIA/0.5",
+            "User-Agent": "NOVIA/0.6",
         },
     )
     try:
@@ -307,9 +306,16 @@ class CreateTab(BoxLayout):
         text = self.prompt.text.strip()
         if not text:
             return
-        self.out.add("[" + escape_markup(self.kind.text) + "] " +
-                     escape_markup(text) +
-                     "\nSaved. The generation engine is not connected yet.")
+        items = load_json("creations.json", [])
+        items.append({
+            "kind": self.kind.text,
+            "prompt": text,
+            "when": datetime.datetime.now().strftime("%d %b %H:%M"),
+        })
+        save_json("creations.json", items)
+        self.out.add(escape_markup("[" + self.kind.text + "] " + text) +
+                     "\nSaved to My list. The generation engine is not "
+                     "connected yet.")
         self.prompt.text = ""
 
 
@@ -397,6 +403,47 @@ class TradeTab(BoxLayout):
         self.refresh()
 
 
+# ---------- My list (saved creations) ----------
+
+class ListTab(BoxLayout):
+    def __init__(self, **kw):
+        super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
+        self.out = ScrollLabel("")
+        self.add_widget(self.out)
+        r = row(dp(48))
+        d = Button(text="Delete last")
+        d.bind(on_release=self.delete_last)
+        c = Button(text="Clear list")
+        c.bind(on_release=self.clear)
+        r.add_widget(d)
+        r.add_widget(c)
+        self.add_widget(r)
+        self.refresh()
+
+    def refresh(self):
+        items = load_json("creations.json", [])
+        if not items:
+            self.out.set_text("Your saved creations will appear here.")
+            return
+        lines = []
+        for i, it in enumerate(reversed(items), 1):
+            head = "[b]" + str(i) + ".[/b] "
+            body = escape_markup("[" + it["kind"] + "] " + it["prompt"])
+            lines.append(head + body + "\n" + escape_markup(it["when"]))
+        self.out.set_text("\n\n".join(lines))
+
+    def delete_last(self, *a):
+        items = load_json("creations.json", [])
+        if items:
+            items.pop()
+            save_json("creations.json", items)
+        self.refresh()
+
+    def clear(self, *a):
+        save_json("creations.json", [])
+        self.refresh()
+
+
 # ---------- Settings ----------
 
 class SettingsTab(BoxLayout):
@@ -452,22 +499,51 @@ class SettingsTab(BoxLayout):
 
 # ---------- App ----------
 
+class NoviaRoot(BoxLayout):
+    def __init__(self, **kw):
+        super().__init__(orientation="vertical", **kw)
+
+        top = row(dp(46))
+        top.padding = (dp(8), 0, dp(6), 0)
+        top.add_widget(Label(text="NOVIA", bold=True, font_size=sp(20),
+                             halign="left"))
+        gear = Button(text="Settings", size_hint_x=0.3)
+        gear.bind(on_release=lambda *a: self.show("Settings"))
+        top.add_widget(gear)
+        self.add_widget(top)
+
+        self.area = BoxLayout()
+        self.add_widget(self.area)
+
+        self.pages = {}
+        self.buttons = {}
+        nav = row(dp(58))
+        for name, cls in (("Chat", ChatTab), ("Create", CreateTab),
+                          ("Trade", TradeTab), ("My list", ListTab)):
+            self.pages[name] = cls()
+            b = Button(text=name)
+            b.bind(on_release=lambda inst, n=name: self.show(n))
+            self.buttons[name] = b
+            nav.add_widget(b)
+        self.pages["Settings"] = SettingsTab()
+        self.add_widget(nav)
+        self.show("Chat")
+
+    def show(self, name):
+        self.area.clear_widgets()
+        self.area.add_widget(self.pages[name])
+        for n, b in self.buttons.items():
+            b.background_color = (0.25, 0.55, 1, 1) if n == name else (1, 1, 1, 1)
+        if name == "My list":
+            self.pages[name].refresh()
+
+
 class NoviaApp(App):
     def build(self):
         self.title = "NOVIA"
         Window.clearcolor = (0.05, 0.05, 0.1, 1)
         Window.softinput_mode = "below_target"
-
-        panel = TabbedPanel(do_default_tab=False, tab_width=dp(85))
-        first = None
-        for name, cls in (("Chat", ChatTab), ("Create", CreateTab),
-                          ("Trade", TradeTab), ("Settings", SettingsTab)):
-            item = TabbedPanelItem(text=name)
-            item.add_widget(cls())
-            panel.add_widget(item)
-            first = first or item
-        panel.switch_to(first)
-        return panel
+        return NoviaRoot()
 
 
 if __name__ == "__main__":
