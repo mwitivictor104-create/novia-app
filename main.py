@@ -8,6 +8,7 @@ import re
 import ssl
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from kivy.app import App
@@ -19,6 +20,8 @@ from kivy.metrics import dp, sp
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
+from kivy.uix.gridlayout import GridLayout
+from kivy.uix.image import Image
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.spinner import Spinner
@@ -39,6 +42,7 @@ PRESETS = {
 }
 
 GREETING = "Hello! How can I help you?"
+IMAGE_URL = "https://image.pollinations.ai/prompt/"
 
 
 # ---------- helpers ----------
@@ -185,6 +189,29 @@ def clean_reply(text):
     return "\n".join(out).strip()
 
 
+def make_picture(prompt, folder):
+    """Asks a free online service for a picture and saves it."""
+    os.makedirs(folder, exist_ok=True)
+    seed = random.randint(1, 999999)
+    url = (IMAGE_URL + urllib.parse.quote(prompt) +
+           "?width=512&height=512&nologo=true&seed=" + str(seed))
+    req = urllib.request.Request(url, headers={"User-Agent": "NOVIA/0.9"})
+    try:
+        with urllib.request.urlopen(req, timeout=120, context=SSL_CTX) as r:
+            data = r.read()
+            kind = r.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as e:
+        raise RuntimeError("HTTP " + str(e.code))
+    if "image" not in kind or len(data) < 1000:
+        raise RuntimeError("The service did not return a picture.")
+    ext = ".png" if "png" in kind else ".jpg"
+    name = datetime.datetime.now().strftime("%Y%m%d_%H%M%S") + ext
+    path = os.path.join(folder, name)
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+
 def ask_ai(settings, messages):
     """Calls any OpenAI-compatible chat service (Groq, Gemini, ...)."""
     url = settings["base_url"].rstrip("/") + "/chat/completions"
@@ -195,7 +222,7 @@ def ask_ai(settings, messages):
         headers={
             "Content-Type": "application/json",
             "Authorization": "Bearer " + settings["api_key"],
-            "User-Agent": "NOVIA/0.8",
+            "User-Agent": "NOVIA/0.9",
         },
     )
     try:
@@ -370,32 +397,74 @@ class ChatTab(BoxLayout):
 class CreateTab(BoxLayout):
     def __init__(self, **kw):
         super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
+        self.busy = False
         self.kind = Spinner(
             text="Picture", values=("Picture", "Video", "Movie", "Cartoon"),
             size_hint_y=None, height=dp(52),
         )
-        self.prompt = TextInput(hint_text="Describe what to create", size_hint_y=0.35)
+        self.prompt = TextInput(hint_text="Describe what to create",
+                                size_hint_y=0.25)
         go = Button(text="Generate", size_hint_y=None, height=dp(52))
         go.bind(on_release=self.generate)
-        self.out = ScrollLabel("Your creations will appear here.")
-        for w in (self.kind, self.prompt, go, self.out):
+        self.status = Label(text="Pictures and cartoons work. Videos come later.",
+                            size_hint_y=None, height=dp(40), font_size=sp(14))
+        self.preview = Image(size_hint_y=0.5, fit_mode="contain")
+        for w in (self.kind, self.prompt, go, self.status, self.preview):
             self.add_widget(w)
+
+    def save_item(self, kind, text, path):
+        items = load_json("creations.json", [])
+        items.append({
+            "kind": kind,
+            "prompt": text,
+            "when": datetime.datetime.now().strftime("%d %b %H:%M"),
+            "path": path,
+        })
+        save_json("creations.json", items)
 
     def generate(self, *a):
         text = self.prompt.text.strip()
-        if not text:
+        if not text or self.busy:
             return
-        items = load_json("creations.json", [])
-        items.append({
-            "kind": self.kind.text,
-            "prompt": text,
-            "when": datetime.datetime.now().strftime("%d %b %H:%M"),
-        })
-        save_json("creations.json", items)
-        self.out.add(escape_markup("[" + self.kind.text + "] " + text) +
-                     "\nSaved to My list. The generation engine is not "
-                     "connected yet.")
-        self.prompt.text = ""
+        kind = self.kind.text
+        if kind in ("Video", "Movie"):
+            self.save_item(kind, text, "")
+            self.status.text = ("Saved to My list. Videos and movies need a "
+                                "paid service, so they are not connected yet.")
+            self.prompt.text = ""
+            return
+        self.busy = True
+        self.status.text = "Creating your picture... this can take up to a minute."
+        styled = text
+        if kind == "Cartoon":
+            styled = "cartoon style, colorful illustration, " + text
+        folder = os.path.join(App.get_running_app().user_data_dir, "pictures")
+        threading.Thread(target=self._worker,
+                         args=(kind, text, styled[:400], folder),
+                         daemon=True).start()
+
+    def _worker(self, kind, text, styled, folder):
+        try:
+            path, err = make_picture(styled, folder), ""
+        except Exception as e:
+            path, err = "", str(e)
+        Clock.schedule_once(lambda dt: self.done(kind, text, path, err))
+
+    def done(self, kind, text, path, err):
+        self.busy = False
+        if path:
+            self.save_item(kind, text, path)
+            self.preview.source = path
+            self.preview.reload()
+            self.status.text = "Done! Saved to My list."
+            self.prompt.text = ""
+        elif "HTTP 429" in err:
+            self.status.text = "Too many requests. Wait 15 seconds and try again."
+        elif "urlopen error" in err or "timed out" in err:
+            self.status.text = ("No internet, or the service is slow. "
+                                "Try again.")
+        else:
+            self.status.text = "Could not create the picture. " + err[:120]
 
 
 # ---------- Trade (paper trading, goal auto-close) ----------
@@ -487,8 +556,12 @@ class TradeTab(BoxLayout):
 class ListTab(BoxLayout):
     def __init__(self, **kw):
         super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
-        self.out = ScrollLabel("")
-        self.add_widget(self.out)
+        sv = ScrollView()
+        self.grid = GridLayout(cols=1, size_hint_y=None, spacing=dp(12),
+                               padding=dp(4))
+        self.grid.bind(minimum_height=self.grid.setter("height"))
+        sv.add_widget(self.grid)
+        self.add_widget(sv)
         r = row(dp(48))
         d = Button(text="Delete last")
         d.bind(on_release=self.delete_last)
@@ -499,26 +572,47 @@ class ListTab(BoxLayout):
         self.add_widget(r)
         self.refresh()
 
+    def text_label(self, text):
+        lbl = Label(text=text, markup=True, size_hint_y=None, halign="left",
+                    valign="top", font_size=sp(16))
+        lbl.bind(width=lambda inst, w: setattr(inst, "text_size", (w, None)))
+        lbl.bind(texture_size=lambda inst, ts: setattr(inst, "height", ts[1]))
+        return lbl
+
     def refresh(self):
+        self.grid.clear_widgets()
         items = load_json("creations.json", [])
         if not items:
-            self.out.set_text("Your saved creations will appear here.")
+            self.grid.add_widget(
+                self.text_label("Your saved creations will appear here."))
             return
-        lines = []
         for i, it in enumerate(reversed(items), 1):
-            head = "[b]" + str(i) + ".[/b] "
-            body = escape_markup("[" + it["kind"] + "] " + it["prompt"])
-            lines.append(head + body + "\n" + escape_markup(it["when"]))
-        self.out.set_text("\n\n".join(lines))
+            head = ("[b]" + str(i) + ".[/b] " +
+                    escape_markup("[" + it["kind"] + "] " + it["prompt"]) +
+                    "\n" + escape_markup(it["when"]))
+            self.grid.add_widget(self.text_label(head))
+            path = it.get("path", "")
+            if path and os.path.exists(path):
+                self.grid.add_widget(Image(source=path, size_hint_y=None,
+                                           height=dp(260), fit_mode="contain"))
+
+    def remove_file(self, item):
+        try:
+            if item.get("path"):
+                os.remove(item["path"])
+        except Exception:
+            pass
 
     def delete_last(self, *a):
         items = load_json("creations.json", [])
         if items:
-            items.pop()
+            self.remove_file(items.pop())
             save_json("creations.json", items)
         self.refresh()
 
     def clear(self, *a):
+        for it in load_json("creations.json", []):
+            self.remove_file(it)
         save_json("creations.json", [])
         self.refresh()
 
@@ -592,11 +686,11 @@ class NoviaRoot(BoxLayout):
     def __init__(self, **kw):
         super().__init__(orientation="vertical", **kw)
 
-        top = row(dp(46))
+        top = row(dp(40))
         top.padding = (dp(8), 0, dp(6), 0)
         top.add_widget(Label(text="NOVIA", bold=True, font_size=sp(20),
                              halign="left"))
-        gear = GearButton(size_hint_x=None, width=dp(46))
+        gear = GearButton(size_hint_x=None, width=dp(34))
         gear.bind(on_release=lambda *a: self.show("Settings"))
         top.add_widget(gear)
         self.add_widget(top)
