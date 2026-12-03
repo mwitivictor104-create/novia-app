@@ -13,13 +13,17 @@ import urllib.request
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
+from kivy.graphics import (Color, Ellipse, PopMatrix, PushMatrix, Rectangle,
+                           Rotate)
 from kivy.metrics import dp, sp
+from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
+from kivy.uix.widget import Widget
 from kivy.utils import escape_markup
 
 try:
@@ -191,7 +195,7 @@ def ask_ai(settings, messages):
         headers={
             "Content-Type": "application/json",
             "Authorization": "Bearer " + settings["api_key"],
-            "User-Agent": "NOVIA/0.7",
+            "User-Agent": "NOVIA/0.8",
         },
     )
     try:
@@ -259,28 +263,42 @@ def row(height=dp(52)):
     return BoxLayout(size_hint_y=None, height=height, spacing=dp(6))
 
 
+class GearButton(ButtonBehavior, Widget):
+    """A round button with a gear drawn on it."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.bind(pos=self.draw, size=self.draw, state=self.draw)
+        self.draw()
+
+    def draw(self, *a):
+        self.canvas.clear()
+        cx, cy = self.center
+        r = min(self.width, self.height) / 2.0
+        base = (0.35, 0.35, 0.42, 1) if self.state == "normal" else (0.25, 0.55, 1, 1)
+        g = r * 0.55
+        h = g * 0.4
+        with self.canvas:
+            Color(*base)
+            Ellipse(pos=(cx - r, cy - r), size=(2 * r, 2 * r))
+            Color(1, 1, 1, 1)
+            Ellipse(pos=(cx - g, cy - g), size=(2 * g, 2 * g))
+            for i in range(4):
+                PushMatrix()
+                Rotate(angle=i * 45, origin=(cx, cy))
+                Rectangle(pos=(cx - g * 0.28, cy - g * 1.35),
+                          size=(g * 0.56, g * 2.7))
+                PopMatrix()
+            Color(*base)
+            Ellipse(pos=(cx - h, cy - h), size=(2 * h, 2 * h))
+
+
 # ---------- Chat ----------
 
 class ChatTab(BoxLayout):
     def __init__(self, **kw):
         super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
         self.history = load_json("chat.json", [])
-
-        top = row(dp(44))
-        new_btn = Button(text="New chat")
-        new_btn.bind(on_release=self.new_chat)
-        top.add_widget(new_btn)
-        for label, prompt in (
-            ("Quiz", "Quiz me. Ask which topic I like, then start with an "
-                     "easy question."),
-            ("Joke", "Tell me a short, funny joke."),
-            ("Study", "Give me a quick study tip and offer to help me "
-                      "study a topic."),
-        ):
-            b = Button(text=label)
-            b.bind(on_release=lambda inst, p=prompt: self.quick(p))
-            top.add_widget(b)
-        self.add_widget(top)
 
         self.log = ScrollLabel("")
         self.add_widget(self.log)
@@ -508,8 +526,9 @@ class ListTab(BoxLayout):
 # ---------- Settings ----------
 
 class SettingsTab(BoxLayout):
-    def __init__(self, **kw):
+    def __init__(self, on_new_chat=None, **kw):
         super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
+        self.on_new_chat = on_new_chat
         s = load_settings()
 
         self.add_widget(Label(text="AI service", size_hint_y=None, height=dp(30)))
@@ -542,7 +561,16 @@ class SettingsTab(BoxLayout):
         self.add_widget(save)
         self.status = Label(size_hint_y=None, height=dp(36))
         self.add_widget(self.status)
+
+        new_chat = Button(text="Start a new chat", size_hint_y=None, height=dp(52))
+        new_chat.bind(on_release=self.start_new_chat)
+        self.add_widget(new_chat)
         self.add_widget(Label())
+
+    def start_new_chat(self, *a):
+        if self.on_new_chat:
+            self.on_new_chat()
+        self.status.text = "New chat started."
 
     def on_provider(self, spinner, text):
         if text in PRESETS:
@@ -568,7 +596,7 @@ class NoviaRoot(BoxLayout):
         top.padding = (dp(8), 0, dp(6), 0)
         top.add_widget(Label(text="NOVIA", bold=True, font_size=sp(20),
                              halign="left"))
-        gear = Button(text="Settings", size_hint_x=0.3)
+        gear = GearButton(size_hint_x=None, width=dp(46))
         gear.bind(on_release=lambda *a: self.show("Settings"))
         top.add_widget(gear)
         self.add_widget(top)
@@ -586,7 +614,8 @@ class NoviaRoot(BoxLayout):
             b.bind(on_release=lambda inst, n=name: self.show(n))
             self.buttons[name] = b
             nav.add_widget(b)
-        self.pages["Settings"] = SettingsTab()
+        self.pages["Settings"] = SettingsTab(
+            on_new_chat=self.pages["Chat"].new_chat)
         self.add_widget(nav)
         self.show("Chat")
 
