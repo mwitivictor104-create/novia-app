@@ -1,12 +1,14 @@
 import ast
 import datetime
 import json
+import math
 import operator
 import os
 import random
 import re
 import ssl
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -14,8 +16,8 @@ import urllib.request
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
-from kivy.graphics import (Color, Ellipse, PopMatrix, PushMatrix, Rectangle,
-                           Rotate)
+from kivy.graphics import (Color, Ellipse, Line, PopMatrix, PushMatrix,
+                           Rectangle, Rotate)
 from kivy.metrics import dp, sp
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
@@ -58,6 +60,12 @@ JOKES = [
     "I would tell you a construction joke, but I am still working on it.",
     "Why did the banana go to the doctor? It was not peeling well.",
 ]
+
+MARKET_URL = "https://data-api.binance.vision/api/v3/"
+COINS = ("BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT")
+FRAMES = ("15m", "1h", "4h", "1d")
+FEE = 0.001
+START_CASH = 1000.0
 
 PICTURE_KINDS = ("Picture", "Cartoon")
 TEXT_KINDS = {
@@ -243,7 +251,7 @@ def make_picture(prompt, folder):
     seed = random.randint(1, 999999)
     url = (IMAGE_URL + urllib.parse.quote(prompt) +
            "?width=512&height=512&nologo=true&seed=" + str(seed))
-    req = urllib.request.Request(url, headers={"User-Agent": "NOVIA/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "NOVIA/1.1"})
     try:
         with urllib.request.urlopen(req, timeout=120, context=SSL_CTX) as r:
             data = r.read()
@@ -260,6 +268,182 @@ def make_picture(prompt, folder):
     return path
 
 
+def http_json(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": "NOVIA/1.1"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError("HTTP " + str(e.code))
+
+
+def fetch_klines(symbol, interval, limit=100):
+    rows = http_json(MARKET_URL + "klines?symbol=" + symbol + "&interval=" +
+                     interval + "&limit=" + str(limit))
+    return [{"t": r[0], "o": float(r[1]), "h": float(r[2]), "l": float(r[3]),
+             "c": float(r[4]), "v": float(r[5])} for r in rows]
+
+
+def fetch_price(symbol):
+    return float(http_json(MARKET_URL + "ticker/price?symbol=" + symbol)["price"])
+
+
+def sma(values, n):
+    if len(values) < n:
+        return None
+    return sum(values[-n:]) / n
+
+
+def sma_series(values, n):
+    out = []
+    for i in range(len(values)):
+        if i + 1 < n:
+            out.append(None)
+        else:
+            out.append(sum(values[i + 1 - n:i + 1]) / n)
+    return out
+
+
+def rsi(values, n=14):
+    if len(values) <= n:
+        return None
+    gains = losses = 0.0
+    for i in range(len(values) - n, len(values)):
+        d = values[i] - values[i - 1]
+        if d >= 0:
+            gains += d
+        else:
+            losses -= d
+    if losses == 0:
+        return 100.0
+    rs = (gains / n) / (losses / n)
+    return 100.0 - 100.0 / (1.0 + rs)
+
+
+def analyse(candles):
+    closes = [c["c"] for c in candles]
+    highs = [c["h"] for c in candles]
+    lows = [c["l"] for c in candles]
+    last = closes[-1]
+    s20, s50 = sma(closes, 20), sma(closes, 50)
+    rets = [(closes[i] / closes[i - 1] - 1) * 100 for i in range(1, len(closes))]
+    mean = sum(rets) / len(rets) if rets else 0.0
+    vol = math.sqrt(sum((x - mean) ** 2 for x in rets) / len(rets)) if rets else 0.0
+    if s20 and s50 and last > s20 > s50:
+        trend = "UP (price above both averages)"
+    elif s20 and s50 and last < s20 < s50:
+        trend = "DOWN (price below both averages)"
+    else:
+        trend = "MIXED / SIDEWAYS"
+    return {
+        "last": last,
+        "change": (last / closes[0] - 1) * 100,
+        "sma20": s20, "sma50": s50, "rsi": rsi(closes),
+        "vol": vol, "trend": trend,
+        "support": min(lows[-20:]), "resistance": max(highs[-20:]),
+    }
+
+
+def describe(a, symbol, frame):
+    lines = [
+        symbol + " on the " + frame + " chart (last " + "100 candles)",
+        "Price: {:,.4f}".format(a["last"]),
+        "Change over the period: {:+.2f}%".format(a["change"]),
+        "Trend: " + a["trend"],
+    ]
+    if a["sma20"]:
+        lines.append("Average of last 20 candles: {:,.4f}".format(a["sma20"]))
+    if a["sma50"]:
+        lines.append("Average of last 50 candles: {:,.4f}".format(a["sma50"]))
+    if a["rsi"] is not None:
+        note = ("high, may be overbought" if a["rsi"] > 70 else
+                "low, may be oversold" if a["rsi"] < 30 else "normal range")
+        lines.append("RSI(14): {:.0f} ({})".format(a["rsi"], note))
+    lines.append("Typical move per candle: {:.2f}%".format(a["vol"]))
+    lines.append("Recent low (support): {:,.4f}".format(a["support"]))
+    lines.append("Recent high (resistance): {:,.4f}".format(a["resistance"]))
+    lines.append("Practice tool only. Not financial advice. Markets are "
+                 "unpredictable.")
+    return "\n".join(lines)
+
+
+def new_account():
+    return {"cash": START_CASH, "qty": 0.0, "entry": 0.0, "cost": 0.0,
+            "symbol": "", "history": []}
+
+
+def paper_buy(acct, symbol, price, spend):
+    if price <= 0:
+        return "No price yet. Open the Market page and tap Refresh."
+    if acct["qty"] > 0 and acct["symbol"] != symbol:
+        return "Sell your " + acct["symbol"] + " first."
+    spend = min(spend, acct["cash"])
+    if spend < 1:
+        return "Not enough cash to buy."
+    qty = spend * (1 - FEE) / price
+    acct["cash"] -= spend
+    acct["cost"] += spend
+    acct["qty"] += qty
+    acct["entry"] = acct["cost"] / acct["qty"]
+    acct["symbol"] = symbol
+    return "Bought {:.6f} {} at {:,.4f}".format(qty, symbol, price)
+
+
+def paper_sell(acct, price, reason):
+    if acct["qty"] <= 0:
+        return "You are not holding anything."
+    proceeds = acct["qty"] * price * (1 - FEE)
+    pnl = proceeds - acct["cost"]
+    pct = pnl / acct["cost"] * 100 if acct["cost"] else 0.0
+    acct["history"].insert(0, {
+        "symbol": acct["symbol"], "entry": acct["entry"], "exit": price,
+        "pnl": pnl, "pct": pct, "reason": reason,
+        "when": datetime.datetime.now().strftime("%d %b %H:%M"),
+    })
+    del acct["history"][50:]
+    acct["cash"] += proceeds
+    sym = acct["symbol"]
+    acct["qty"] = acct["cost"] = acct["entry"] = 0.0
+    acct["symbol"] = ""
+    return "{}: sold {} at {:,.4f}. Result {:+.2f} USDT ({:+.2f}%)".format(
+        reason, sym, price, pnl, pct)
+
+
+def check_exit(acct, price, sl, tp):
+    if acct["qty"] <= 0 or acct["entry"] <= 0:
+        return ""
+    pct = (price / acct["entry"] - 1) * 100
+    if sl > 0 and pct <= -sl:
+        return "Stop loss"
+    if tp > 0 and pct >= tp:
+        return "Take profit"
+    return ""
+
+
+def account_text(acct, prices):
+    value = acct["cash"]
+    lines = []
+    if acct["qty"] > 0:
+        p = prices.get(acct["symbol"], 0.0)
+        now = acct["qty"] * p * (1 - FEE) if p else acct["cost"]
+        value += now
+        pnl = now - acct["cost"]
+        lines.append("Holding {:.6f} {} (bought at {:,.4f})".format(
+            acct["qty"], acct["symbol"], acct["entry"]))
+        lines.append("Now worth about {:,.2f} USDT ({:+.2f})".format(now, pnl))
+    else:
+        lines.append("Not holding anything.")
+    lines.append("Cash: {:,.2f} USDT".format(acct["cash"]))
+    lines.append("Total: {:,.2f} USDT (started with {:,.0f})".format(
+        value, START_CASH))
+    h = acct["history"]
+    if h:
+        wins = len([x for x in h if x["pnl"] > 0])
+        lines.append("Closed trades: {} (wins {}, losses {})".format(
+            len(h), wins, len(h) - wins))
+    return "\n".join(lines)
+
+
 def ask_ai(settings, messages):
     """Calls any OpenAI-compatible chat service (Groq, Gemini, ...)."""
     url = settings["base_url"].rstrip("/") + "/chat/completions"
@@ -270,7 +454,7 @@ def ask_ai(settings, messages):
         headers={
             "Content-Type": "application/json",
             "Authorization": "Bearer " + settings["api_key"],
-            "User-Agent": "NOVIA/1.0",
+            "User-Agent": "NOVIA/1.1",
         },
     )
     try:
@@ -366,6 +550,52 @@ class GearButton(ButtonBehavior, Widget):
                 PopMatrix()
             Color(*base)
             Ellipse(pos=(cx - h, cy - h), size=(2 * h, 2 * h))
+
+
+class LineChart(Widget):
+    """Draws closing prices (blue) and the 20-candle average (orange)."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.closes = []
+        self.avg = []
+        self.bind(pos=self.draw, size=self.draw)
+
+    def set_data(self, closes, avg):
+        self.closes = closes
+        self.avg = avg
+        self.draw()
+
+    def draw(self, *a):
+        self.canvas.clear()
+        with self.canvas:
+            Color(0.08, 0.08, 0.14, 1)
+            Rectangle(pos=self.pos, size=self.size)
+            n = len(self.closes)
+            if n < 2:
+                return
+            vals = list(self.closes) + [v for v in self.avg if v is not None]
+            lo, hi = min(vals), max(vals)
+            if hi == lo:
+                hi = lo + 1.0
+
+            def pt(i, v):
+                x = self.x + self.width * i / (n - 1)
+                y = self.y + self.height * 0.05 + self.height * 0.9 * (v - lo) / (hi - lo)
+                return [x, y]
+
+            pts = []
+            for i, v in enumerate(self.closes):
+                pts += pt(i, v)
+            Color(0.3, 0.8, 1, 1)
+            Line(points=pts, width=1.4)
+            pts = []
+            for i, v in enumerate(self.avg):
+                if v is not None:
+                    pts += pt(i, v)
+            if len(pts) >= 4:
+                Color(1, 0.7, 0.2, 1)
+                Line(points=pts, width=1.2)
 
 
 # ---------- Chat ----------
@@ -614,88 +844,243 @@ class CreateTab(BoxLayout):
             self.status.text = "Could not create the picture. " + err[:120]
 
 
-# ---------- Trade (paper trading, goal auto-close) ----------
+# ---------- Trade (real prices, practice money) ----------
 
 class TradeTab(BoxLayout):
     def __init__(self, **kw):
         super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
-        self.cash = 10000.0
-        self.shares = 0
-        self.price = 100.0
-        self.goal = 11000.0
-        self.closed = False
+        self.active = False
+        self.busy = False
+        self.last = 0.0
+        self.candles = []
+        self.prices = {}
+        self.acct = load_json("paper.json", None) or new_account()
+        for k, v in new_account().items():
+            self.acct.setdefault(k, v)
 
-        self.info = Label(font_size=sp(18), halign="center")
-        self.add_widget(self.info)
-        self.msg = Label(text="PAPER TRADING (practice money only)",
-                         size_hint_y=None, height=dp(40), font_size=sp(14))
-        self.add_widget(self.msg)
+        sw = row(dp(44))
+        for label, page in (("Market", "market"), ("Orders", "orders")):
+            b = Button(text=label)
+            b.bind(on_release=lambda inst, p=page: self.show_page(p))
+            sw.add_widget(b)
+        self.add_widget(sw)
 
-        g = row()
-        self.goal_in = TextInput(text="11000", multiline=False,
-                                 input_filter="float", hint_text="Goal")
-        setg = Button(text="Set goal", size_hint_x=0.4)
-        setg.bind(on_release=self.set_goal)
-        g.add_widget(self.goal_in)
-        g.add_widget(setg)
-        self.add_widget(g)
+        self.area = BoxLayout()
+        self.add_widget(self.area)
+        self.market = self.build_market()
+        self.orders = self.build_orders()
+        self.show_page("market")
+        self.update_account()
+        Clock.schedule_interval(self.auto_refresh, 10)
 
-        b = row()
-        buy = Button(text="Buy 1")
-        sell = Button(text="Sell 1")
-        reset = Button(text="Reset")
-        buy.bind(on_release=lambda *a: self.trade(1))
-        sell.bind(on_release=lambda *a: self.trade(-1))
-        reset.bind(on_release=self.reset)
-        for w in (buy, sell, reset):
-            b.add_widget(w)
-        self.add_widget(b)
+    # ----- pages -----
+    def build_market(self):
+        m = BoxLayout(orientation="vertical", spacing=dp(6))
+        r = row(dp(46))
+        self.coin = Spinner(text="BTCUSDT", values=COINS)
+        self.frame = Spinner(text="1h", values=FRAMES)
+        self.coin.bind(text=lambda *a: self.refresh_market())
+        self.frame.bind(text=lambda *a: self.refresh_market())
+        r.add_widget(self.coin)
+        r.add_widget(self.frame)
+        m.add_widget(r)
+        self.price_lbl = Label(text="Open this page to load real prices.",
+                               size_hint_y=None, height=dp(34), font_size=sp(17))
+        m.add_widget(self.price_lbl)
+        self.chart = LineChart(size_hint_y=0.32)
+        m.add_widget(self.chart)
+        self.analysis = ScrollLabel("PRACTICE ONLY. Prices are real, the money "
+                                    "is not.", size_hint_y=0.38)
+        m.add_widget(self.analysis)
+        b = row(dp(48))
+        rf = Button(text="Refresh")
+        rf.bind(on_release=lambda *a: self.refresh_market())
+        ai = Button(text="AI analysis")
+        ai.bind(on_release=self.ai_analysis)
+        b.add_widget(rf)
+        b.add_widget(ai)
+        m.add_widget(b)
+        return m
 
-        self.refresh()
-        Clock.schedule_interval(self.tick, 1.0)
+    def build_orders(self):
+        o = BoxLayout(orientation="vertical", spacing=dp(6))
+        self.acct_view = ScrollLabel("", size_hint_y=0.3)
+        o.add_widget(self.acct_view)
+        r = row(dp(48))
+        self.amount = TextInput(text="100", multiline=False, input_filter="float",
+                                hint_text="USDT to spend")
+        buy = Button(text="Buy", size_hint_x=0.25)
+        buy.bind(on_release=self.buy)
+        sell = Button(text="Sell all", size_hint_x=0.3)
+        sell.bind(on_release=self.sell)
+        r.add_widget(self.amount)
+        r.add_widget(buy)
+        r.add_widget(sell)
+        o.add_widget(r)
+        r2 = row(dp(48))
+        self.sl = TextInput(text="3", multiline=False, input_filter="float",
+                            hint_text="Stop loss %")
+        self.tp = TextInput(text="6", multiline=False, input_filter="float",
+                            hint_text="Take profit %")
+        r2.add_widget(self.sl)
+        r2.add_widget(self.tp)
+        o.add_widget(r2)
+        self.order_msg = Label(text="Stop loss and take profit sell for you "
+                                    "while NOVIA is open.", size_hint_y=None,
+                               height=dp(40), font_size=sp(13))
+        o.add_widget(self.order_msg)
+        self.hist = ScrollLabel("", size_hint_y=0.3)
+        o.add_widget(self.hist)
+        rs = Button(text="Reset practice account", size_hint_y=None, height=dp(44))
+        rs.bind(on_release=self.reset)
+        o.add_widget(rs)
+        return o
 
-    def equity(self):
-        return self.cash + self.shares * self.price
+    def show_page(self, page):
+        self.area.clear_widgets()
+        self.area.add_widget(self.market if page == "market" else self.orders)
+        if page == "orders":
+            self.update_account()
 
-    def refresh(self):
-        self.info.text = (
-            "Price: {:,.2f}\nShares: {}\nCash: {:,.2f}\n"
-            "Total value: {:,.2f}\nGoal: {:,.2f}"
-        ).format(self.price, self.shares, self.cash, self.equity(), self.goal)
+    # ----- loading real prices -----
+    def on_show(self):
+        self.refresh_market()
 
-    def tick(self, dt):
-        self.price = max(1.0, self.price * (1 + random.uniform(-0.01, 0.012)))
-        if not self.closed and self.shares > 0 and self.equity() >= self.goal:
-            self.cash += self.shares * self.price
-            self.shares = 0
-            self.closed = True
-            self.msg.text = "Goal reached! Everything was sold to lock in the profit."
-        self.refresh()
+    def auto_refresh(self, dt):
+        holding = self.acct["qty"] > 0
+        if (self.active or holding) and not self.busy and \
+                time.time() - self.last > 30:
+            self.refresh_market()
 
-    def trade(self, qty):
-        if self.closed:
-            self.msg.text = "Goal reached. Tap Reset to start again."
+    def refresh_market(self, *a):
+        if self.busy:
             return
-        if qty > 0 and self.cash >= self.price:
-            self.cash -= self.price
-            self.shares += 1
-        elif qty < 0 and self.shares > 0:
-            self.cash += self.price
-            self.shares -= 1
-        self.refresh()
+        self.busy = True
+        symbol, frame = self.coin.text, self.frame.text
+        held = self.acct["symbol"] if self.acct["qty"] > 0 else ""
+        self.price_lbl.text = "Loading " + symbol + "..."
+        threading.Thread(target=self._fetch, args=(symbol, frame, held),
+                         daemon=True).start()
 
-    def set_goal(self, *a):
+    def _fetch(self, symbol, frame, held):
+        candles, held_price, err = [], 0.0, ""
         try:
-            self.goal = float(self.goal_in.text)
-            self.msg.text = "Goal set."
+            candles = fetch_klines(symbol, frame)
+            if held and held != symbol:
+                held_price = fetch_price(held)
+        except Exception as e:
+            err = str(e)
+        Clock.schedule_once(
+            lambda dt: self.apply_data(symbol, frame, candles, held, held_price, err))
+
+    def apply_data(self, symbol, frame, candles, held, held_price, err):
+        self.busy = False
+        self.last = time.time()
+        if err:
+            if "451" in err or "403" in err:
+                msg = "This price service is not available in your country."
+            elif "429" in err or "418" in err:
+                msg = "Too many requests. Wait a minute."
+            else:
+                msg = "No internet, or the price service is down."
+            self.price_lbl.text = msg
+            return
+        if not candles:
+            return
+        self.prices[symbol] = candles[-1]["c"]
+        if held and held != symbol and held_price:
+            self.prices[held] = held_price
+        if symbol == self.coin.text and frame == self.frame.text:
+            closes = [c["c"] for c in candles]
+            self.candles = candles
+            self.price_lbl.text = "{}  {:,.4f}".format(symbol, closes[-1])
+            self.chart.set_data(closes, sma_series(closes, 20))
+            a = analyse(candles)
+            self.analysis.set_text(escape_markup(describe(a, symbol, frame)))
+        self.auto_exit()
+        self.update_account()
+
+    def auto_exit(self):
+        acct = self.acct
+        if acct["qty"] <= 0:
+            return
+        price = self.prices.get(acct["symbol"], 0.0)
+        if not price:
+            return
+        reason = check_exit(acct, price, self.num(self.sl), self.num(self.tp))
+        if reason:
+            self.order_msg.text = paper_sell(acct, price, reason)
+            save_json("paper.json", acct)
+
+    # ----- AI analysis -----
+    def ai_analysis(self, *a):
+        if not self.candles:
+            self.analysis.set_text("Tap Refresh first to load prices.")
+            return
+        s = get_settings()
+        if not s.get("api_key"):
+            self.analysis.set_text("The AI is not connected. Check Settings.")
+            return
+        symbol, frame = self.coin.text, self.frame.text
+        facts = describe(analyse(self.candles), symbol, frame)
+        prompt = ("Here is real market data.\n" + facts + "\nExplain in simple "
+                  "words what this suggests about the trend, momentum and risk. "
+                  "Mention one thing that could prove this view wrong. Do not "
+                  "give financial advice, do not promise profit, and say that "
+                  "markets are unpredictable. Plain text, under 150 words.")
+        messages = [{"role": "system", "content": system_prompt()},
+                    {"role": "user", "content": prompt}]
+        self.analysis.set_text(escape_markup(facts) + "\n\nAI is thinking...")
+        threading.Thread(target=self._ai_worker, args=(s, messages, facts),
+                         daemon=True).start()
+
+    def _ai_worker(self, s, messages, facts):
+        try:
+            reply = clean_reply(ask_ai(s, messages))
+        except Exception as e:
+            reply = explain(e)
+        Clock.schedule_once(lambda dt: self.analysis.set_text(
+            escape_markup(facts) + "\n\n[b]AI view:[/b]\n" + escape_markup(reply)))
+
+    # ----- practice orders -----
+    def num(self, box):
+        try:
+            return float(box.text)
         except ValueError:
-            self.msg.text = "Type a number for the goal."
-        self.refresh()
+            return 0.0
+
+    def buy(self, *a):
+        symbol = self.coin.text
+        price = self.prices.get(symbol, 0.0)
+        self.order_msg.text = paper_buy(self.acct, symbol, price,
+                                        self.num(self.amount))
+        save_json("paper.json", self.acct)
+        self.update_account()
+
+    def sell(self, *a):
+        symbol = self.acct["symbol"]
+        price = self.prices.get(symbol, 0.0)
+        if self.acct["qty"] > 0 and not price:
+            self.order_msg.text = "No price yet. Open Market and tap Refresh."
+            return
+        self.order_msg.text = paper_sell(self.acct, price, "Manual sale")
+        save_json("paper.json", self.acct)
+        self.update_account()
 
     def reset(self, *a):
-        self.cash, self.shares, self.price, self.closed = 10000.0, 0, 100.0, False
-        self.msg.text = "Reset. PAPER TRADING (practice money only)"
-        self.refresh()
+        self.acct = new_account()
+        save_json("paper.json", self.acct)
+        self.order_msg.text = "Practice account reset to 1000 USDT."
+        self.update_account()
+
+    def update_account(self):
+        self.acct_view.set_text(escape_markup(account_text(self.acct, self.prices)))
+        lines = []
+        for h in self.acct["history"][:15]:
+            lines.append("{} {} {:+.2f} USDT ({:+.2f}%) {}".format(
+                h["when"], h["symbol"], h["pnl"], h["pct"], h["reason"]))
+        self.hist.set_text(escape_markup("\n".join(lines)) if lines
+                           else "Your closed trades will be listed here.")
 
 
 # ---------- My list (saved creations) ----------
@@ -867,8 +1252,12 @@ class NoviaRoot(BoxLayout):
         self.area.add_widget(self.pages[name])
         for n, b in self.buttons.items():
             b.background_color = (0.25, 0.55, 1, 1) if n == name else (1, 1, 1, 1)
+        for n, p in self.pages.items():
+            p.active = (n == name)
         if name == "My list":
             self.pages[name].refresh()
+        if name == "Trade":
+            self.pages[name].on_show()
 
 
 class NoviaApp(App):
