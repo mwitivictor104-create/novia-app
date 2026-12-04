@@ -44,6 +44,44 @@ PRESETS = {
 GREETING = "Hello! How can I help you?"
 IMAGE_URL = "https://image.pollinations.ai/prompt/"
 
+OFFLINE_FALLBACK = ("I am offline right now. I saved your message and I will "
+                    "answer it as soon as the internet is back.")
+
+JOKES = [
+    "Why did the phone go to school? It wanted to be smarter.",
+    "Why did the scarecrow win a prize? He was outstanding in his field.",
+    "I told my computer I needed a break. Now it will not stop sending me "
+    "vacation ads.",
+    "Why do bees have sticky hair? Because they use honeycombs.",
+    "What do you call a sleeping bull? A bulldozer.",
+    "Why was the math book sad? It had too many problems.",
+    "I would tell you a construction joke, but I am still working on it.",
+    "Why did the banana go to the doctor? It was not peeling well.",
+]
+
+PICTURE_KINDS = ("Picture", "Cartoon")
+TEXT_KINDS = {
+    "Song (lyrics)": (
+        "Write original song lyrics about this idea. Give a title, two "
+        "verses, a chorus and a short bridge. Do not copy any existing "
+        "song. Idea: "),
+    "Sermon": (
+        "Write a short, warm preaching message on this topic. Give a "
+        "title, an opening, three main points with simple everyday "
+        "examples, and a closing with an encouraging call to action. "
+        "Topic: "),
+    "Comedy": (
+        "Write a short, clean, family-friendly stand-up comedy script "
+        "about this topic. Include a funny opening and a strong ending. "
+        "Topic: "),
+    "Story": (
+        "Write a short story with a beginning, a middle and an ending "
+        "about this idea. Idea: "),
+    "Social post": (
+        "Create social media content about this topic: a catchy caption, "
+        "five hashtags, and a short video script idea. Topic: "),
+}
+
 
 # ---------- helpers ----------
 
@@ -144,12 +182,13 @@ def offline_reply(text):
                 "Good afternoon" if now.hour < 18 else "Good evening")
         return (part + "! I am offline right now, but I can tell you the "
                 "time and date and do simple maths.")
+    if "joke" in low:
+        return random.choice(JOKES)
     if "thank" in low:
         return "You are welcome!"
     if "how are you" in low:
         return "I am doing well, thank you. I am offline right now though."
-    return ("I am offline right now, so I can only tell the time and date "
-            "and do simple maths. Connect to the internet and ask me again.")
+    return OFFLINE_FALLBACK
 
 
 def system_prompt():
@@ -189,13 +228,22 @@ def clean_reply(text):
     return "\n".join(out).strip()
 
 
+def content_prompt():
+    return (
+        "You are NOVIA, a creative writing assistant. Write in plain text "
+        "only, with no markdown symbols such as ** or # or backticks. Make "
+        "the work original and well organised, with short paragraphs. Keep "
+        "it under about 350 words."
+    )
+
+
 def make_picture(prompt, folder):
     """Asks a free online service for a picture and saves it."""
     os.makedirs(folder, exist_ok=True)
     seed = random.randint(1, 999999)
     url = (IMAGE_URL + urllib.parse.quote(prompt) +
            "?width=512&height=512&nologo=true&seed=" + str(seed))
-    req = urllib.request.Request(url, headers={"User-Agent": "NOVIA/0.9"})
+    req = urllib.request.Request(url, headers={"User-Agent": "NOVIA/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=120, context=SSL_CTX) as r:
             data = r.read()
@@ -222,7 +270,7 @@ def ask_ai(settings, messages):
         headers={
             "Content-Type": "application/json",
             "Authorization": "Bearer " + settings["api_key"],
-            "User-Agent": "NOVIA/0.9",
+            "User-Agent": "NOVIA/1.0",
         },
     )
     try:
@@ -326,6 +374,9 @@ class ChatTab(BoxLayout):
     def __init__(self, **kw):
         super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
         self.history = load_json("chat.json", [])
+        self.pending = load_json("pending.json", [])
+        self.busy = False
+        Clock.schedule_interval(self.retry_pending, 20)
 
         self.log = ScrollLabel("")
         self.add_widget(self.log)
@@ -385,23 +436,62 @@ class ChatTab(BoxLayout):
             msg = str(e)
             if "urlopen error" in msg or "timed out" in msg:
                 reply = offline_reply(text)
+                if reply == OFFLINE_FALLBACK:
+                    self.pending.append(text)
+                    save_json("pending.json", self.pending)
             else:
                 reply = explain(e)
             if self.history and self.history[-1]["role"] == "user":
                 self.history.pop()
         Clock.schedule_once(lambda dt: self.log.replace_last(fmt_novia(reply)))
 
+    def retry_pending(self, dt):
+        """When the internet is back, answer the messages saved offline."""
+        if not self.pending or self.busy:
+            return
+        s = get_settings()
+        if not s.get("api_key"):
+            return
+        text = self.pending[0]
+        self.busy = True
+        messages = ([{"role": "system", "content": system_prompt()}] +
+                    self.history[-20:] + [{"role": "user", "content": text}])
+        threading.Thread(target=self._retry_worker, args=(s, messages, text),
+                         daemon=True).start()
 
-# ---------- Create (picture / video / movie / cartoon) ----------
+    def _retry_worker(self, s, messages, text):
+        reply = ""
+        try:
+            reply = clean_reply(ask_ai(s, messages))
+        except Exception:
+            reply = ""
+        Clock.schedule_once(lambda dt: self.retry_done(text, reply))
+
+    def retry_done(self, text, reply):
+        self.busy = False
+        if not reply:
+            return
+        if self.pending and self.pending[0] == text:
+            self.pending.pop(0)
+            save_json("pending.json", self.pending)
+        self.history.append({"role": "user", "content": text})
+        self.history.append({"role": "assistant", "content": reply})
+        save_json("chat.json", self.history)
+        self.log.add(fmt_user(text))
+        self.log.add(fmt_novia(reply))
+
+
+# ---------- Create (pictures, songs, sermons, comedy and more) ----------
 
 class CreateTab(BoxLayout):
     def __init__(self, **kw):
         super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
         self.busy = False
-        self.kind = Spinner(
-            text="Picture", values=("Picture", "Video", "Movie", "Cartoon"),
-            size_hint_y=None, height=dp(52),
-        )
+        kinds = (("Picture", "Cartoon", "Song (lyrics)", "Sermon", "Comedy",
+                  "Story", "Social post", "Video", "Movie"))
+        self.kind = Spinner(text="Picture", values=kinds,
+                            size_hint_y=None, height=dp(52))
+        self.kind.bind(text=self.on_kind)
         self.prompt = TextInput(hint_text="Describe what to create",
                                 size_hint_y=0.25)
         go = Button(text="Generate", size_hint_y=None, height=dp(52))
@@ -409,16 +499,43 @@ class CreateTab(BoxLayout):
         self.status = Label(text="Pictures and cartoons work. Videos come later.",
                             size_hint_y=None, height=dp(40), font_size=sp(14))
         self.preview = Image(size_hint_y=0.5, fit_mode="contain")
-        for w in (self.kind, self.prompt, go, self.status, self.preview):
+        self.text_out = ScrollLabel("", size_hint_y=0)
+        self.text_out.opacity = 0
+        for w in (self.kind, self.prompt, go, self.status, self.preview,
+                  self.text_out):
             self.add_widget(w)
 
-    def save_item(self, kind, text, path):
+    def show_mode(self, picture):
+        if picture:
+            self.preview.size_hint_y = 0.5
+            self.preview.opacity = 1
+            self.text_out.size_hint_y = 0
+            self.text_out.opacity = 0
+        else:
+            self.preview.size_hint_y = 0
+            self.preview.opacity = 0
+            self.text_out.size_hint_y = 0.5
+            self.text_out.opacity = 1
+
+    def on_kind(self, spinner, text):
+        if text in PICTURE_KINDS:
+            self.status.text = "Makes a picture with a free online service."
+            self.show_mode(True)
+        elif text in TEXT_KINDS:
+            self.status.text = "Written by the AI. Needs internet."
+            self.show_mode(False)
+        else:
+            self.status.text = "Videos and movies are not connected yet."
+            self.show_mode(True)
+
+    def save_item(self, kind, text, path, content=""):
         items = load_json("creations.json", [])
         items.append({
             "kind": kind,
             "prompt": text,
             "when": datetime.datetime.now().strftime("%d %b %H:%M"),
             "path": path,
+            "content": content,
         })
         save_json("creations.json", items)
 
@@ -433,6 +550,17 @@ class CreateTab(BoxLayout):
                                 "paid service, so they are not connected yet.")
             self.prompt.text = ""
             return
+        if kind in TEXT_KINDS:
+            s = get_settings()
+            if not s.get("api_key"):
+                self.status.text = "The AI is not connected. Check Settings."
+                return
+            self.busy = True
+            self.status.text = "Writing... this can take a few seconds."
+            task = TEXT_KINDS[kind] + text
+            threading.Thread(target=self._text_worker,
+                             args=(kind, text, task, s), daemon=True).start()
+            return
         self.busy = True
         self.status.text = "Creating your picture... this can take up to a minute."
         styled = text
@@ -442,6 +570,25 @@ class CreateTab(BoxLayout):
         threading.Thread(target=self._worker,
                          args=(kind, text, styled[:400], folder),
                          daemon=True).start()
+
+    def _text_worker(self, kind, text, task, s):
+        try:
+            messages = [{"role": "system", "content": content_prompt()},
+                        {"role": "user", "content": task}]
+            out, err = clean_reply(ask_ai(s, messages)), ""
+        except Exception as e:
+            out, err = "", str(e)
+        Clock.schedule_once(lambda dt: self.text_done(kind, text, out, err))
+
+    def text_done(self, kind, text, out, err):
+        self.busy = False
+        if out:
+            self.save_item(kind, text, "", out)
+            self.text_out.set_text(escape_markup(out))
+            self.status.text = "Done! Saved to My list."
+            self.prompt.text = ""
+        else:
+            self.status.text = explain(err)[:150]
 
     def _worker(self, kind, text, styled, folder):
         try:
@@ -591,6 +738,8 @@ class ListTab(BoxLayout):
                     escape_markup("[" + it["kind"] + "] " + it["prompt"]) +
                     "\n" + escape_markup(it["when"]))
             self.grid.add_widget(self.text_label(head))
+            if it.get("content"):
+                self.grid.add_widget(self.text_label(escape_markup(it["content"])))
             path = it.get("path", "")
             if path and os.path.exists(path):
                 self.grid.add_widget(Image(source=path, size_hint_y=None,
