@@ -67,7 +67,14 @@ FRAMES = ("15m", "1h", "4h", "1d")
 FEE = 0.001
 START_CASH = 1000.0
 
+RETIRED_MODELS = ("gemini-2.5-flash",)
 PICTURE_KINDS = ("Picture", "Cartoon")
+CREATE_MODES = ("Auto", "Picture", "Cartoon", "Song (lyrics)", "Sermon",
+                "Comedy", "Story", "Social post")
+CREATE_WELCOME = ("Tell me what to create, like in a chat. Try: draw a red "
+                  "apple, write a song about hope, preach about faith, tell "
+                  "a funny story. You can also say hello. Videos are not "
+                  "available yet.")
 TEXT_KINDS = {
     "Song (lyrics)": (
         "Write original song lyrics about this idea. Give a title, two "
@@ -114,7 +121,11 @@ def save_json(name, data):
 
 
 def load_settings():
-    return load_json("settings.json", {})
+    s = load_json("settings.json", {})
+    if s.get("model") in RETIRED_MODELS:
+        s["model"] = PRESETS["Gemini"][1]
+        save_json("settings.json", s)
+    return s
 
 
 def save_settings(data):
@@ -245,15 +256,41 @@ def content_prompt():
     )
 
 
+def detect_kind(text):
+    """Works out what the person wants from their words."""
+    low = text.lower()
+    if any(w in low for w in ("video", "movie", "film", "animation")):
+        return "Video"
+    if "cartoon" in low:
+        return "Cartoon"
+    if any(w in low for w in ("picture", "image", "photo", "draw", "paint",
+                              "illustration", "logo", "wallpaper")):
+        return "Picture"
+    if any(w in low for w in ("song", "lyrics", "chorus")):
+        return "Song (lyrics)"
+    if any(w in low for w in ("sermon", "preach", "devotion")):
+        return "Sermon"
+    if any(w in low for w in ("comedy", "joke", "stand-up", "standup")):
+        return "Comedy"
+    if "story" in low:
+        return "Story"
+    if "funny" in low:
+        return "Comedy"
+    if any(w in low for w in ("caption", "hashtag", "social", "tiktok",
+                              "instagram", "script")):
+        return "Social post"
+    return "Chat"
+
+
 def make_picture(prompt, folder):
     """Asks a free online service for a picture and saves it."""
     os.makedirs(folder, exist_ok=True)
     seed = random.randint(1, 999999)
     url = (IMAGE_URL + urllib.parse.quote(prompt) +
            "?width=512&height=512&nologo=true&seed=" + str(seed))
-    req = urllib.request.Request(url, headers={"User-Agent": "NOVIA/1.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "NOVIA/1.2"})
     try:
-        with urllib.request.urlopen(req, timeout=120, context=SSL_CTX) as r:
+        with urllib.request.urlopen(req, timeout=60, context=SSL_CTX) as r:
             data = r.read()
             kind = r.headers.get("Content-Type", "")
     except urllib.error.HTTPError as e:
@@ -269,7 +306,7 @@ def make_picture(prompt, folder):
 
 
 def http_json(url, timeout=20):
-    req = urllib.request.Request(url, headers={"User-Agent": "NOVIA/1.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "NOVIA/1.2"})
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
             return json.loads(r.read().decode())
@@ -454,7 +491,7 @@ def ask_ai(settings, messages):
         headers={
             "Content-Type": "application/json",
             "Authorization": "Bearer " + settings["api_key"],
-            "User-Agent": "NOVIA/1.1",
+            "User-Agent": "NOVIA/1.2",
         },
     )
     try:
@@ -598,6 +635,35 @@ class LineChart(Widget):
                 Line(points=pts, width=1.2)
 
 
+class ThreadView(ScrollView):
+    """A scrolling conversation made of text bubbles and pictures."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.grid = GridLayout(cols=1, size_hint_y=None, spacing=dp(10),
+                               padding=dp(4))
+        self.grid.bind(minimum_height=self.grid.setter("height"))
+        self.add_widget(self.grid)
+
+    def to_bottom(self):
+        Clock.schedule_once(lambda dt: setattr(self, "scroll_y", 0), 0.2)
+        Clock.schedule_once(lambda dt: setattr(self, "scroll_y", 0), 0.8)
+
+    def text(self, markup):
+        lbl = Label(text=markup, markup=True, size_hint_y=None, halign="left",
+                    valign="top", font_size=sp(16))
+        lbl.bind(width=lambda inst, w: setattr(inst, "text_size", (w, None)))
+        lbl.bind(texture_size=lambda inst, ts: setattr(inst, "height", ts[1]))
+        self.grid.add_widget(lbl)
+        self.to_bottom()
+        return lbl
+
+    def image(self, path):
+        self.grid.add_widget(Image(source=path, size_hint_y=None,
+                                   height=dp(300), fit_mode="contain"))
+        self.to_bottom()
+
+
 # ---------- Chat ----------
 
 class ChatTab(BoxLayout):
@@ -711,52 +777,33 @@ class ChatTab(BoxLayout):
         self.log.add(fmt_novia(reply))
 
 
-# ---------- Create (pictures, songs, sermons, comedy and more) ----------
+# ---------- Create (a chat that makes pictures, songs, sermons...) ----------
 
 class CreateTab(BoxLayout):
     def __init__(self, **kw):
         super().__init__(orientation="vertical", padding=dp(6), spacing=dp(6), **kw)
         self.busy = False
-        kinds = (("Picture", "Cartoon", "Song (lyrics)", "Sermon", "Comedy",
-                  "Story", "Social post", "Video", "Movie"))
-        self.kind = Spinner(text="Picture", values=kinds,
-                            size_hint_y=None, height=dp(52))
-        self.kind.bind(text=self.on_kind)
-        self.prompt = TextInput(hint_text="Describe what to create",
-                                size_hint_y=0.25)
-        go = Button(text="Generate", size_hint_y=None, height=dp(52))
-        go.bind(on_release=self.generate)
-        self.status = Label(text="Pictures and cartoons work. Videos come later.",
-                            size_hint_y=None, height=dp(40), font_size=sp(14))
-        self.preview = Image(size_hint_y=0.5, fit_mode="contain")
-        self.text_out = ScrollLabel("", size_hint_y=0)
-        self.text_out.opacity = 0
-        for w in (self.kind, self.prompt, go, self.status, self.preview,
-                  self.text_out):
-            self.add_widget(w)
+        self.busy_since = 0.0
+        self.last_pic = 0.0
+        self.msgs = []
 
-    def show_mode(self, picture):
-        if picture:
-            self.preview.size_hint_y = 0.5
-            self.preview.opacity = 1
-            self.text_out.size_hint_y = 0
-            self.text_out.opacity = 0
-        else:
-            self.preview.size_hint_y = 0
-            self.preview.opacity = 0
-            self.text_out.size_hint_y = 0.5
-            self.text_out.opacity = 1
+        top = row(dp(44))
+        self.mode = Spinner(text="Auto", values=CREATE_MODES)
+        top.add_widget(self.mode)
+        self.add_widget(top)
 
-    def on_kind(self, spinner, text):
-        if text in PICTURE_KINDS:
-            self.status.text = "Makes a picture with a free online service."
-            self.show_mode(True)
-        elif text in TEXT_KINDS:
-            self.status.text = "Written by the AI. Needs internet."
-            self.show_mode(False)
-        else:
-            self.status.text = "Videos and movies are not connected yet."
-            self.show_mode(True)
+        self.view = ThreadView()
+        self.add_widget(self.view)
+        self.view.text(fmt_novia(CREATE_WELCOME))
+
+        r = row(dp(56))
+        self.box = TextInput(hint_text="What should I create?", multiline=False)
+        self.box.bind(on_text_validate=self.send)
+        btn = Button(text="Send", size_hint_x=0.3)
+        btn.bind(on_release=self.send)
+        r.add_widget(self.box)
+        r.add_widget(btn)
+        self.add_widget(r)
 
     def save_item(self, kind, text, path, content=""):
         items = load_json("creations.json", [])
@@ -769,79 +816,121 @@ class CreateTab(BoxLayout):
         })
         save_json("creations.json", items)
 
-    def generate(self, *a):
-        text = self.prompt.text.strip()
-        if not text or self.busy:
+    def send(self, *a):
+        text = self.box.text.strip()
+        if not text:
             return
-        kind = self.kind.text
+        if self.busy and time.time() - self.busy_since < 90:
+            self.view.text(fmt_novia("Please wait, I am still working on your "
+                                     "last request."))
+            return
+        self.box.text = ""
+        self.view.text(fmt_user(text))
+        mode = self.mode.text
+        kind = detect_kind(text) if mode == "Auto" else mode
         if kind in ("Video", "Movie"):
-            self.save_item(kind, text, "")
-            self.status.text = ("Saved to My list. Videos and movies need a "
-                                "paid service, so they are not connected yet.")
-            self.prompt.text = ""
-            return
-        if kind in TEXT_KINDS:
-            s = get_settings()
-            if not s.get("api_key"):
-                self.status.text = "The AI is not connected. Check Settings."
-                return
-            self.busy = True
-            self.status.text = "Writing... this can take a few seconds."
-            task = TEXT_KINDS[kind] + text
-            threading.Thread(target=self._text_worker,
-                             args=(kind, text, task, s), daemon=True).start()
+            self.save_item("Video", text, "")
+            self.view.text(fmt_novia(
+                "Videos and movies need a paid service, so I cannot make them "
+                "yet. I saved your idea in My list. I can write a script, a "
+                "song or a picture instead."))
             return
         self.busy = True
-        self.status.text = "Creating your picture... this can take up to a minute."
-        styled = text
-        if kind == "Cartoon":
-            styled = "cartoon style, colorful illustration, " + text
-        folder = os.path.join(App.get_running_app().user_data_dir, "pictures")
-        threading.Thread(target=self._worker,
-                         args=(kind, text, styled[:400], folder),
+        self.busy_since = time.time()
+        if kind in PICTURE_KINDS:
+            holder = self.view.text(fmt_novia(
+                "Creating your picture... the free service allows about one "
+                "picture every 15 seconds."))
+            styled = text
+            if kind == "Cartoon":
+                styled = "cartoon style, colorful illustration, " + text
+            folder = os.path.join(App.get_running_app().user_data_dir, "pictures")
+            threading.Thread(target=self._pic_worker,
+                             args=(kind, text, styled[:400], folder, holder),
+                             daemon=True).start()
+            return
+        s = get_settings()
+        if not s.get("api_key"):
+            self.busy = False
+            self.view.text(fmt_novia("The AI is not connected. Open Settings "
+                                     "(the gear), fill in the boxes and tap "
+                                     "Save."))
+            return
+        holder = self.view.text(fmt_novia("Writing..."))
+        if kind == "Chat":
+            self.msgs.append({"role": "user", "content": text})
+            messages = ([{"role": "system", "content": system_prompt()}] +
+                        self.msgs[-12:])
+        else:
+            messages = [{"role": "system", "content": content_prompt()},
+                        {"role": "user", "content": TEXT_KINDS[kind] + text}]
+        threading.Thread(target=self._ai_worker,
+                         args=(kind, text, s, messages, holder),
                          daemon=True).start()
 
-    def _text_worker(self, kind, text, task, s):
+    def _ai_worker(self, kind, text, s, messages, holder):
+        out, err = "", ""
         try:
-            messages = [{"role": "system", "content": content_prompt()},
-                        {"role": "user", "content": task}]
-            out, err = clean_reply(ask_ai(s, messages)), ""
+            out = clean_reply(ask_ai(s, messages))
         except Exception as e:
-            out, err = "", str(e)
-        Clock.schedule_once(lambda dt: self.text_done(kind, text, out, err))
+            err = str(e)
+        Clock.schedule_once(lambda dt: self.ai_done(kind, text, out, err, holder))
 
-    def text_done(self, kind, text, out, err):
+    def ai_done(self, kind, text, out, err, holder):
         self.busy = False
         if out:
-            self.save_item(kind, text, "", out)
-            self.text_out.set_text(escape_markup(out))
-            self.status.text = "Done! Saved to My list."
-            self.prompt.text = ""
+            holder.text = fmt_novia(out)
+            if kind == "Chat":
+                self.msgs.append({"role": "assistant", "content": out})
+            else:
+                self.save_item(kind, text, "", out)
+                holder.text = fmt_novia(out) + "\n\n[i]Saved to My list.[/i]"
+            self.view.to_bottom()
+            return
+        if kind == "Chat" and self.msgs and self.msgs[-1]["role"] == "user":
+            self.msgs.pop()
+        if "urlopen error" in err or "timed out" in err:
+            if kind == "Chat":
+                holder.text = fmt_novia(offline_reply(text))
+            else:
+                holder.text = fmt_novia("No internet. Try again when you are "
+                                        "online.")
         else:
-            self.status.text = explain(err)[:150]
+            holder.text = fmt_novia(explain(err))
 
-    def _worker(self, kind, text, styled, folder):
-        try:
-            path, err = make_picture(styled, folder), ""
-        except Exception as e:
-            path, err = "", str(e)
-        Clock.schedule_once(lambda dt: self.done(kind, text, path, err))
+    def _pic_worker(self, kind, text, styled, folder, holder):
+        path, err = "", ""
+        for attempt in range(2):
+            wait = 16 - (time.time() - self.last_pic)
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                path = make_picture(styled, folder)
+                err = ""
+                self.last_pic = time.time()
+                break
+            except Exception as e:
+                err = str(e)
+                self.last_pic = time.time()
+                if "HTTP 429" not in err and "timed out" not in err:
+                    break
+        Clock.schedule_once(
+            lambda dt: self.pic_done(kind, text, path, err, holder))
 
-    def done(self, kind, text, path, err):
+    def pic_done(self, kind, text, path, err, holder):
         self.busy = False
         if path:
+            holder.text = fmt_novia("Here is your picture:")
+            self.view.image(path)
             self.save_item(kind, text, path)
-            self.preview.source = path
-            self.preview.reload()
-            self.status.text = "Done! Saved to My list."
-            self.prompt.text = ""
         elif "HTTP 429" in err:
-            self.status.text = "Too many requests. Wait 15 seconds and try again."
+            holder.text = fmt_novia("The free picture service is busy. Wait "
+                                    "20 seconds and ask again.")
         elif "urlopen error" in err or "timed out" in err:
-            self.status.text = ("No internet, or the service is slow. "
-                                "Try again.")
+            holder.text = fmt_novia("No internet, or the picture service is "
+                                    "slow. Try again.")
         else:
-            self.status.text = "Could not create the picture. " + err[:120]
+            holder.text = fmt_novia("I could not make the picture. " + err[:120])
 
 
 # ---------- Trade (real prices, practice money) ----------
@@ -1187,13 +1276,40 @@ class SettingsTab(BoxLayout):
         save = Button(text="Save", size_hint_y=None, height=dp(52))
         save.bind(on_release=self.save)
         self.add_widget(save)
-        self.status = Label(size_hint_y=None, height=dp(36))
+        test = Button(text="Test the AI", size_hint_y=None, height=dp(52))
+        test.bind(on_release=self.test_ai)
+        self.add_widget(test)
+        self.status = Label(size_hint_y=None, height=dp(90), font_size=sp(13),
+                            halign="center", valign="middle")
+        self.status.bind(
+            width=lambda inst, w: setattr(inst, "text_size", (w, None)))
         self.add_widget(self.status)
 
         new_chat = Button(text="Start a new chat", size_hint_y=None, height=dp(52))
         new_chat.bind(on_release=self.start_new_chat)
         self.add_widget(new_chat)
         self.add_widget(Label())
+
+    def test_ai(self, *a):
+        s = get_settings()
+        if not s.get("api_key"):
+            self.status.text = "No key yet. Paste your key above and tap Save."
+            return
+        self.status.text = "Testing..."
+        s["base_url"] = self.url.text.strip() or s["base_url"]
+        s["model"] = self.model.text.strip() or s["model"]
+        if self.key.text.strip():
+            s["api_key"] = self.key.text.strip()
+        threading.Thread(target=self._test_worker, args=(s,), daemon=True).start()
+
+    def _test_worker(self, s):
+        try:
+            reply = ask_ai(s, [{"role": "user",
+                                "content": "Reply with the single word: ready"}])
+            msg = "The AI works. It answered: " + reply[:60]
+        except Exception as e:
+            msg = "Problem: " + explain(e)
+        Clock.schedule_once(lambda dt: setattr(self.status, "text", msg))
 
     def start_new_chat(self, *a):
         if self.on_new_chat:
